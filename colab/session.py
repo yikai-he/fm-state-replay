@@ -39,6 +39,27 @@ def prepare_data(archive=None):
     print("CW5 data ready", target)
 
 
+def prepare_evaluator():
+    """Keep the benchmark's Python and NumPy separate from Colab's GPU environment."""
+    tools = ROOT / ".venv-colab-tools"
+    uv = tools / "bin" / "uv"
+    env = ROOT / ".venv-colab-eval"
+    python = env / "bin" / "python"
+    packages = json.loads((ROOT / "evaluation.json").read_text())["runtime"]
+    print("Preparing CPU evaluation environment (Python 3.12, MetaWorld, MuJoCo)...", flush=True)
+    if not uv.is_file():
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-deps",
+                        "--target", str(tools), "uv==0.9.18"], check=True)
+    if not python.is_file():
+        subprocess.run([uv, "venv", "--python", "3.12", env], check=True)
+    # This also checks the cached environment when the notebook is reused for another seed.
+    subprocess.run([uv, "pip", "install", "--quiet", "--python", python, "--torch-backend", "cpu",
+                    "torch==2.9.1+cpu", *(f"{name}=={pin}" for name, pin in packages.items())], check=True)
+    subprocess.run([python, "-B", "-c", "import evaluate, gymnasium, metaworld, mujoco, scipy"],
+                   cwd=ROOT, check=True)
+    return python
+
+
 def run_gpu(*, seed=0, smoke=False):
     import torch
     import yaml
@@ -49,6 +70,7 @@ def run_gpu(*, seed=0, smoke=False):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain", "-uno"], cwd=ROOT):
         raise RuntimeError("Tracked files have local edits. Commit or reconcile them before training.")
+    eval_python = prepare_evaluator()
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
     cfg["device"] = "cuda"
     (ROOT / ".colab-gpu.yaml").write_text(yaml.safe_dump(cfg))
@@ -58,8 +80,10 @@ def run_gpu(*, seed=0, smoke=False):
     runtime = dict(commit=commit, gpu=torch.cuda.get_device_name(0), cuda=torch.version.cuda,
                    **{key: version(key) for key in ("torch", "numpy", "scipy", "torchdiffeq")})
     print(runtime, "\n", out, flush=True)
+    print("已启用逐阶段评估，每个 Stage 结束后打印任务成功率和累计 R 矩阵。", flush=True)
+    # train.py waits for evaluate.py to print the cumulative R matrix before advancing.
     cmd = [sys.executable, "-Bu", "train.py", "--config", ".colab-gpu.yaml", "--run", name,
-           "--seed", str(seed), "--fm-per-task", "--offline"]
+           "--seed", str(seed), "--fm-per-task", "--eval-python", str(eval_python)]
     if smoke:
         cmd.append("--smoke")
     with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
@@ -74,9 +98,13 @@ def run_gpu(*, seed=0, smoke=False):
             raise subprocess.CalledProcessError(status, cmd)
     (out / "gpu-runtime.json").write_text(json.dumps(runtime, indent=2))
     print((out / "complete.json").read_text())
+    matrix_path = out / "evaluation" / "success-matrix.json"
+    matrix = json.loads(matrix_path.read_text())
+    final = zip(matrix["tasks"], matrix["R"][-1], strict=True)
+    print("最终成功率", "  ".join(f"{task} {rate:.1%}" for task, rate in final), flush=True)
+    print("Saved R matrix", matrix_path, flush=True)
     if not smoke:
         from google.colab import files
         path = shutil.make_archive(str(ROOT.parent / name), "zip", ROOT, "outputs/" + name)
-        print("../continual-learning/.venv/bin/python -B evaluate.py --run", name)
         files.download(path)
     return out
