@@ -1,10 +1,12 @@
 """Train the state-only FM-G continual learner on offline Sawyer CW5 demonstrations."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -293,6 +295,27 @@ def train_stages(cfg, entries, output):
         yield report
 
 
+@contextmanager
+def stage_evaluator(args):
+    """Keep the pinned CPU interpreter alive and wait for each printed matrix."""
+    command = [args.eval_python, "-Bu", str(PROJECT / "evaluate.py"), "--run", args.run,
+               "--stage-stream", "--eval-workers", str(args.eval_workers)]
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def evaluate(stage):
+            print(stage, file=proc.stdin, flush=True)
+            for line in proc.stdout:
+                if line.rstrip() == f"STAGE_DONE {stage}":
+                    return
+                print(line, end="", flush=True)
+            raise RuntimeError(f"Evaluator exited with code {proc.wait()} before completing stage {stage}")
+
+        yield evaluate
+        proc.stdin.close()
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, command)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=PROJECT / "config.yaml")
@@ -307,7 +330,10 @@ def main():
                         help="Split BC batches equally between current and real replay after stage 0")
     parser.add_argument("--offline", action="store_true", help="Defer simulator evaluation")
     parser.add_argument("--eval-python", default=sys.executable, help="Python interpreter with the pinned simulator")
+    parser.add_argument("--eval-workers", type=int, default=0, help="CPU evaluation processes (0 auto, 1 serial)")
     args = parser.parse_args()
+    if args.eval_workers < 0:
+        parser.error("--eval-workers must be nonnegative")
     cfg = load_config(args.config, args.smoke)
     if args.fm_per_task:
         cfg["fm_per_task"] = True
@@ -347,6 +373,7 @@ def main():
     write_json(output / "config.json", dict(
         **cfg, data_contract=CONTRACT, replay_unit_observations=HORIZON, torch_threads=1,
         offline=args.offline, eval_python=None if args.offline else args.eval_python,
+        eval_workers=None if args.offline else args.eval_workers,
         evaluation_episodes=1 if args.smoke else protocol["evaluation"]["episodes"],
         evaluation_protocol_sha256=hashlib.sha256(protocol_bytes).hexdigest(),
         dataset_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
@@ -357,13 +384,13 @@ def main():
         print("Offline training. For live R matrices run in a second terminal:", flush=True)
         print(f"  ../continual-learning/.venv/bin/python -B evaluate.py --run {args.run} --watch", flush=True)
     training_seconds = evaluation_seconds = 0.0
-    for report in train_stages(cfg, manifest["tasks"], output):
-        training_seconds += report["stage_seconds"]
-        if not args.offline:
-            evaluation_started = perf_counter()
-            subprocess.run([args.eval_python, "-B", str(PROJECT / "evaluate.py"), "--run", args.run,
-                            "--stage", str(report["stage"])], check=True)
-            evaluation_seconds += perf_counter() - evaluation_started
+    with nullcontext() if args.offline else stage_evaluator(args) as evaluate:
+        for report in train_stages(cfg, manifest["tasks"], output):
+            training_seconds += report["stage_seconds"]
+            if evaluate is not None:
+                evaluation_started = perf_counter()
+                evaluate(report["stage"])
+                evaluation_seconds += perf_counter() - evaluation_started
     write_json(output / "complete.json", dict(stages=cfg["stages"], training_seconds=training_seconds,
                                              evaluation_seconds=evaluation_seconds,
                                              wall_seconds=perf_counter() - started))

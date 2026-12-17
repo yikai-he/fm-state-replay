@@ -1,9 +1,12 @@
 """Colab helpers reloaded by the notebook's Git sync cell."""
 
+from contextlib import suppress
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,11 +63,13 @@ def prepare_evaluator():
     return python
 
 
-def run_gpu(*, seed=0, smoke=False):
+def run_gpu(*, seed=0, smoke=False, eval_workers=0):
     import torch
     import yaml
     from importlib.metadata import version
 
+    if type(eval_workers) is not int or eval_workers < 0:
+        raise ValueError("EVAL_WORKERS 必须是非负整数。")
     if not torch.cuda.is_available():
         raise RuntimeError("Select a GPU runtime in Colab")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -84,15 +89,21 @@ def run_gpu(*, seed=0, smoke=False):
     # train.py waits for evaluate.py to print the cumulative R matrix before advancing.
     cmd = [sys.executable, "-Bu", "train.py", "--config", ".colab-gpu.yaml", "--run", name,
            "--seed", str(seed), "--fm-per-task", "--eval-python", str(eval_python)]
+    # The pinned 8b4681b3 notebook loads this helper with its original serial train.py.
+    if eval_workers:
+        cmd.extend(["--eval-workers", str(eval_workers)])
     if smoke:
         cmd.append("--smoke")
-    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, start_new_session=True) as proc:
         try:
             for line in proc.stdout:
                 print(line, end="", flush=True)
             status = proc.wait()
         except BaseException:
-            proc.kill()
+            # Stopping the Colab cell must also stop the evaluator and its CPU workers.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
             raise
         if status:
             raise subprocess.CalledProcessError(status, cmd)

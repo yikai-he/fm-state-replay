@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -55,8 +56,27 @@ class ColabSessionTests(unittest.TestCase):
                     exec(form, namespace)
                 run.assert_not_called()
                 namespace["session"]["prepare_evaluator"] = Mock()
-                exec(form, namespace)
-                run.assert_called_once_with(seed=1)
+                exec(form.replace("EVAL_WORKERS = 0", "EVAL_WORKERS = 2"), namespace)
+                if name == "GitHub_GPU.ipynb":
+                    run.assert_called_once_with(seed=1, eval_workers=2)
+                    with self.assertRaisesRegex(ValueError, "EVAL_WORKERS"):
+                        exec(form.replace("EVAL_WORKERS = 0", "EVAL_WORKERS = -1"), namespace)
+                else:
+                    run.assert_called_once_with(seed=1)
+
+    def test_stopping_colab_targets_the_training_process_group(self):
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "get_device_name", return_value="test"),
+              patch.object(session.subprocess, "check_output", side_effect=["abcdefgh", ""]),
+              patch.object(session, "prepare_evaluator", return_value="python"),
+              patch.object(session.subprocess, "Popen") as popen,
+              patch.object(session.os, "killpg") as stop, redirect_stdout(StringIO())):
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout.__iter__.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                session.run_gpu(eval_workers=2)
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            stop.assert_called_once_with(proc.pid, signal.SIGTERM)
 
     def test_run_streams_matrices_and_downloads_evaluation(self):
         evaluator = self.root / ".venv-colab-eval/bin/python"
@@ -74,6 +94,10 @@ class ColabSessionTests(unittest.TestCase):
                     self.assertNotIn("--offline", cmd)
                     self.assertEqual(cmd[cmd.index("--eval-python") + 1], str(evaluator))
                     self.assertEqual(cmd[cmd.index("--seed") + 1], "7")
+                    if smoke:
+                        self.assertNotIn("--eval-workers", cmd)  # Compatible with the pinned notebook.
+                    else:
+                        self.assertEqual(cmd[cmd.index("--eval-workers") + 1], "2")
                     self.assertIn("--fm-per-task", cmd)
                     self.assertEqual("--smoke" in cmd, smoke)
                     out = self.root / "outputs" / cmd[cmd.index("--run") + 1]
@@ -89,7 +113,7 @@ class ColabSessionTests(unittest.TestCase):
                 proc = popen.return_value.__enter__.return_value
                 proc.stdout = lines()
                 proc.wait.return_value = 0
-                result = session.run_gpu(seed=7, smoke=smoke)
+                result = session.run_gpu(seed=7, smoke=smoke, eval_workers=0 if smoke else 2)
                 self.assertIn("已启用逐阶段评估", output.getvalue())
                 self.assertIn("最终成功率 hammer-v3 98.0%  push-wall-v3 72.0%", output.getvalue())
                 if smoke:

@@ -8,9 +8,9 @@ FM-G is an offline continual learner for Sawyer CW5. A conditioned Flow Matching
 
 1. Select a GPU runtime and run the first code cell. It clones `main` or fast-forwards the existing checkout and reloads `colab/session.py`. It uses Colab's PyTorch and installs `torchdiffeq==0.2.5` if missing.
 2. Provide the private `cw5-data.zip` in the data cell, either by uploading it or by setting `USE_DRIVE = True` with that file in MyDrive. The helper checks the expected ZIP hash. Data, SAC weights, historical experiments and the sibling project are external to this repository. For a different library, supply a compatible `expert-trajectories/` directory in the checkout before running the data cell.
-3. Set `SEED` in the last Colab form (default 1). Enable `RUN_SMOKE` for a two-stage check or `RUN_FULL` for all five stages. With both enabled, the check runs first. To repeat the experiment in the same runtime, change `SEED` and rerun only this cell.
+3. Set `SEED` in the last Colab form (default 1). Leave `EVAL_WORKERS = 0` for automatic CPU parallelism, use `1` for serial evaluation or specify a worker count. Enable `RUN_SMOKE` for a two-stage check or `RUN_FULL` for all five stages. With both enabled, the check runs first. To repeat the experiment in the same runtime, change `SEED` and rerun only this cell.
 
-On the first run the launcher uses uv to prepare a separate Python 3.12 environment with CPU PyTorch and the simulator versions from `evaluation.json`. Colab keeps its existing GPU training environment. After each stage, the selected policy runs on every learned task for 50 episodes per task (one in smoke mode). The notebook prints the cumulative R matrix, average performance and forgetting before training continues. The downloaded full-run ZIP includes `evaluation/stage-*.json` and `evaluation/success-matrix.json`. The [fixed revision notebook](colab/GitHub_GPU_seed1.ipynb) uses the launcher from `main` with the training and evaluation scripts at `8b4681b3`.
+On the first run the launcher uses uv to prepare a separate Python 3.12 environment with CPU PyTorch and the simulator versions from `evaluation.json`. Colab keeps its existing GPU training environment. After each stage, the selected policy runs on every learned task for 50 episodes per task (one in smoke mode). The notebook prints the cumulative R matrix, average performance and forgetting before training continues. The downloaded full-run ZIP includes `evaluation/stage-*.json` and `evaluation/success-matrix.json`. The [fixed revision notebook](colab/GitHub_GPU_seed1.ipynb) retains the original serial evaluator at `8b4681b3`.
 
 After pushing code changes to `main`, rerun the first code cell in the same runtime. It preserves local data and outputs. Start a fresh training run to use the new code. Reopen the notebook link for changes to notebook cells themselves.
 
@@ -81,6 +81,10 @@ OMP_NUM_THREADS=1 ../continual-learning/.venv-cw5-cpu/bin/python -B train.py \
 ```
 
 `--config` accepts a single YAML file. Input paths resolve relative to that file. Training verifies each arriving SAC expert archive and its split report.
+
+Both `train.py` and `evaluate.py` accept `--eval-workers N`. The default `0` uses up to four CPU workers based on available CPUs and the Linux cgroup v2 quota. Use `1` for serial evaluation or specify a larger count. Each task uses at most one worker per episode, so smoke mode always uses one. The log and each stage's evaluation JSON record the effective count.
+
+The evaluator stays alive across stages. Each worker loads the selected CPU policy once per stage and reuses a verified MT1 environment for each task. Workers split the episodes of each task by index, preserving configuration order, reset seeds and stochastic action seeds. More workers increase memory usage. Separate invocations of `evaluate.py --stage` each start a new evaluator.
 
 The default `device: cpu` works with a CPU-only PyTorch installation. Setting `device: cuda` enables the GPU path used by Colab. BC uses the same seeded sampler on both devices, gathers the shuffled rows once per epoch and keeps the final partial batch. CPU training retains the original per-head computation. CUDA batches combine only the active heads into one linear projection per output type. Absent heads receive no Adam update. Floating-point rounding can differ from earlier GPU runs. CUDA checks all batch losses together at the end of each epoch before checkpoint selection. Each stage's `report.json` records `bc_seconds` and `bc.actual_gradient_updates`.
 
