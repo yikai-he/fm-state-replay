@@ -8,7 +8,7 @@ FM-G is an offline continual learner for Sawyer CW5. A conditioned Flow Matching
 
 1. Select a GPU runtime and run the first code cell. It clones `main` or fast-forwards the existing checkout and reloads `colab/session.py`. It uses Colab's PyTorch and installs `torchdiffeq==0.2.5` if missing.
 2. Provide the private `cw5-data.zip` in the data cell, either by uploading it or by setting `USE_DRIVE = True` with that file in MyDrive. The helper checks the expected ZIP hash. Data, SAC weights, historical experiments and the sibling project are external to this repository. For a different library, supply a compatible `expert-trajectories/` directory in the checkout before running the data cell.
-3. Run the smoke check, then enable `RUN_FULL` for offline per-task FM training. Each new run records its Git revision and GPU environment. Extract the downloaded ZIP at the local project root and run the printed evaluation command in the pinned local environment.
+3. Set `SEED` in the last Colab form (default 1). Enable `RUN_SMOKE` for a two-stage check or `RUN_FULL` for all five stages. With both enabled, the check runs first. To repeat the experiment in the same runtime, change `SEED` and rerun only this cell. Each full run downloads a ZIP named with its seed, Git revision and timestamp. Extract it at the local project root and run the printed evaluation command in the pinned local environment.
 
 After pushing code changes to `main`, rerun the first code cell in the same runtime. It preserves local data and outputs. Start a fresh training run to use the new code. Reopen the notebook link for changes to notebook cells themselves.
 
