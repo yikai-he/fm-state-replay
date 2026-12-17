@@ -1,0 +1,22 @@
+{
+  "hammer-v3": {
+    "checkpoint": "../continual-learning/experts/sawyer/hammer-v3/legacy_v1/seed_0/best_model.zip",
+    "checkpoint_sha256": "02bf35530a438414775a15cb02991182be401ca21a7a0953ee096fdcc75e2bd8"
+  },
+  "push-wall-v3": {
+    "checkpoint": "../continual-learning/experts/sawyer/push-wall-v3/sac_continuation_20261117/seed_0/best_model.zip",
+    "checkpoint_sha256": "928c2a14fc02391bff2061927d487730e2965470e66888da6e4809af40ff2303"
+  },
+  "faucet-close-v3": {
+    "checkpoint": "../continual-learning/experts/sawyer/faucet-close-v3/seed_0/best_model.zip",
+    "checkpoint_sha256": "7adf6b40f7f658dc862abafc7aa3e3a85a30f3304a7fb97829f98d9727d80ab6"
+  },
+  "push-back-v3": {
+    "checkpoint": "../continual-learning/experts/sawyer/push-back-v3/recovery_2720k_to_3m_best_2920k/seed_0/best_model.zip",
+    "checkpoint_sha256": "f0eca52432b141dc732866100abee388bb8806be54d5c824086168c794137766"
+  },
+  "stick-pull-v3": {
+    "checkpoint": "../continual-learning/experts/sawyer/stick-pull-v3/sac_continuation_20261117/seed_0/best_model.zip",
+    "checkpoint_sha256": "9a07b5a8d6dfeccd30414b02b370c962dc5721a8074783dd0d15f7356034f4f4"
+  }
+}

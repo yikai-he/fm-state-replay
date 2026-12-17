@@ -1,0 +1,20 @@
+# SAC expert Sawyer CW5 30 current + 30 replay, single-frame temporal FM-G preset.
+state_representation: single_frame_temporal
+tasks: [hammer-v3, push-wall-v3, faucet-close-v3, push-back-v3, stick-pull-v3]
+seed: 0
+device: cpu
+data_root: expert-trajectories
+dataset_manifest: expert-trajectories/datasets.json
+evaluation_protocol: evaluation.json
+current_budget: 30
+replay_budget: 30
+bc:
+  hidden_dim: 256
+  epochs: 100
+  batch_size: 256
+  learning_rate: 0.001
+generator:
+  epochs: 300
+  batch_size: 1600
+  learning_rate: 0.001
+  integration_steps: 10

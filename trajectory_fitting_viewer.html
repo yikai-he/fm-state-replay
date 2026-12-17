@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:">
+<title>@@TITLE@@ · FM-G trajectory fitting</title>
+<style>
+@@STYLE@@
+.controls { position: sticky; top: 0; z-index: 3; background: #f5f7f8; padding: 8px 0; }
+fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 13px; margin: 3px 0; }
+.toolbar button, select { font: inherit; color: inherit; padding: 3px 7px; background: white; border: 1px solid #b9c9d1; border-radius: 4px; }
+button:not(:disabled), label:has(input[type="checkbox"]) { cursor: pointer; }
+input { accent-color: #147962; }
+#timestep { flex: 1; min-width: 100px; }
+#timestep-value { min-width: 5.2em; font-variant-numeric: tabular-nums; }
+#world { height: clamp(410px, 62vh, 690px); }
+figcaption { padding: 0 16px 10px; color: #455e6c; }
+#message { color: #8d331e; }
+section { margin-top: 20px; }
+h2 { font-size: 19px; margin: 0 0 8px; }
+.table-wrap { overflow-x: auto; margin: 7px 0; }
+table { border-collapse: collapse; min-width: 630px; width: min(100%, 940px); font-variant-numeric: tabular-nums; }
+th, td { padding: 3px 10px; text-align: right; border-bottom: 1px solid #dfe6ea; }
+th:first-child { text-align: left; }
+thead { background: white; }
+</style>
+<script>@@PLOTLY@@</script>
+</head>
+<body><main>
+<a href="index.html">All Sawyer CW5 tasks</a>
+<h1>@@TITLE@@</h1>
+<p class="muted">@@SOURCE@@</p>
+<div class="controls">
+<fieldset id="controls" disabled aria-label="Trajectory controls">
+  <div class="toolbar">
+    <label for="episode">Expert episode</label><select id="episode"></select>
+    <label for="draw">FM-G draw</label><select id="draw"></select>
+    <label for="lambda">λ · Residual weight</label><select id="lambda"></select>
+    <label for="beta">β · Smoothness weight</label><select id="beta"></select>
+  </div>
+  <div class="toolbar" id="layers" aria-label="Trace visibility"></div>
+  <div class="toolbar">
+    <button id="play" type="button">Play</button><button id="pause" type="button" disabled>Pause</button>
+    <label for="timestep">Timestep</label><input id="timestep" type="range" min="0" max="199" value="0">
+    <output id="timestep-value" for="timestep">0 / 199</output>
+  </div>
+</fieldset>
+<small id="selection" class="muted"></small>
+<p id="message" role="status" hidden></p>
+</div>
+
+<figure aria-label="3D trajectories in world coordinates">
+  <div id="world"></div>
+  <figcaption>Squares mark starts, open diamonds mark ends, and circles mark the selected timestep.
+  The gold diamond marks the shared goal. Original arrows run from the sampled previous position to the raw
+  current position. Fitted arrows run from the preceding fitted position to the current fitted position.</figcaption>
+</figure>
+
+<figure aria-label="Synchronized trajectory signals">
+  <div id="time-series"></div>
+  <figcaption>Solid, dashed and dotted curves identify X, Y, Z in position panels and TCP, Object 1, Object 2
+  in motion panels. Click a time-series point to seek. Position fidelity compares to Raw.
+  Residual fidelity compares adjacent fitted motion with the generated within-observation displacement.
+  Fits use generated positions and reconstructed history. The expert appears here as a goal-matched reference.
+  The spline is fixed at the roughness of the published residual fit (λ = 10, β = 10).</figcaption>
+</figure>
+
+<section aria-labelledby="metrics-heading">
+  <div class="toolbar"><h2 id="metrics-heading">Selected trajectory metrics</h2>
+  <label for="metric-entity">Component</label><select id="metric-entity"></select></div>
+  <p class="muted" id="metric-units"></p>
+  <div class="table-wrap">
+  <table><thead><tr><th scope="col">Metric</th><th scope="col">Real</th><th scope="col">Raw</th>
+  <th scope="col">Spline</th><th scope="col">Residual-guided</th></tr></thead><tbody id="metrics"></tbody></table>
+  </div>
+  <p class="muted">Finite differences use sample indices. Goal distances measure geometric progress.
+  This study fits positions and aperture. Orientation, contacts, and robot dynamics are outside its scope.</p>
+</section>
+</main>
+<script type="application/json" id="viewer-data">@@DATA@@</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("viewer-data").textContent);
+const world = byId("world"), chart = byId("time-series"), slider = byId("timestep");
+const controls = byId("controls"), episode = byId("episode"), draw = byId("draw");
+const steps = Array.from({length: data.steps}, (_, i) => i);
+const colors = {Real: "#233440", Raw: "#c34c29", Spline: "#6d63b5", "Residual-guided": "#14836e",
+                original: "#ad3215", fitted: "#088b80", markers: "#c68720"};
+const methods = ["Real", "Raw", "Spline", "Residual-guided"];
+const dash = ["solid", "dash", "dot"];
+const config = {responsive: true, displaylogo: false, scrollZoom: true};
+const checks = {};
+const sweepCache = new Map();
+let model, state, dynamic, step = 0, queue = Promise.resolve();
+let playing = false, token = 0, webgl = true;
+
+function bytesOf(key) {
+    const bytes = atob(key);
+    const buffer = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i);
+    return buffer;
+}
+const decode = key => new Float32Array(bytesOf(key).buffer);
+async function decodeSweep(index) {
+    const stream = new Blob([bytesOf(data.sweep[index])]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Float32Array(await new Response(stream).arrayBuffer());
+}
+const records = Object.fromEntries(["real", "raw", "prev", "spline"].map(key => [key, decode(data[key])]));
+
+function unpack(store, group) {
+    const value = (t, column) => store[(group * data.steps + t) * 10 + column];
+    return {xyz: data.entities.map((_, i) => steps.map(t => [0, 1, 2].map(a => value(t, 3 * i + a)))),
+            aperture: steps.map(t => value(t, 9))};
+}
+
+const difference = (a, b) => a.map((v, i) => v - b[i]);
+const norm = v => Math.hypot(...v);
+const mm = v => 1000 * norm(v);
+const coords = points => Object.fromEntries(
+    ["x", "y", "z"].slice(0, webgl ? 3 : 2).map((axis, i) => [axis, points.map(p => p?.[i] ?? null)]));
+const adjacent = path => path.map((p, i) => i ? difference(p, path[i - 1]) : null);
+const axis = (key, i) => i === 0 ? key : key + (i + 1);
+
+function arrow(tail, tip) {
+    const delta = difference(tip, tail), length = norm(delta);
+    if (!length) return [];
+    const direction = delta.map(v => v / length);
+    const side = Math.abs(direction[2]) < .9 ? [-direction[1], direction[0], 0] : [0, -direction[2], direction[1]];
+    const head = Math.min(length * .28, .018);
+    const wing = sign => tip.map((p, i) => p - head * direction[i] + sign * .45 * head * side[i] / norm(side));
+    return [tail, tip, null, wing(-1), tip, wing(1), null];
+}
+
+async function selectRecords() {
+    const e = Number(episode.value), g = Number(draw.value);
+    const gridIndex = data.grid.length * byId("lambda").selectedIndex + byId("beta").selectedIndex;
+    if (!sweepCache.has(gridIndex)) {
+        if (sweepCache.size === 4) sweepCache.delete(sweepCache.keys().next().value);
+        sweepCache.set(gridIndex, await decodeSweep(gridIndex));
+    }
+    const goal = data.episodes[e].goal, prev = unpack(records.prev, g);
+    model = {Real: unpack(records.real, e), Raw: unpack(records.raw, g), Spline: unpack(records.spline, g),
+             "Residual-guided": unpack(sweepCache.get(gridIndex), g)};
+    const local = model.Raw.xyz.map((path, i) => path.map((p, t) => difference(p, prev.xyz[i][t])));
+    state = {e, g, gridIndex, goal, prev, local};
+    for (const [method, row] of Object.entries(model)) {
+        const motion = row.xyz.map(adjacent);
+        row.cross = motion.map(path => path.map(v => v && mm(v)));
+        row.position = row.xyz.map((path, i) => path.map((p, t) => mm(difference(p, model.Raw.xyz[i][t]))));
+        row.residual = motion.map((path, i) => path.map((v, t) => v && mm(difference(v, local[i][t]))));
+        row.goal = row.xyz[data.goal_entity].map(p => mm(difference(p.map((v, i) => v + data.goal_offset[i]), goal)));
+        row.within = method === "Real" ? row.cross : local.map(path => path.map(mm));
+    }
+}
+
+function option(el, value, name) {
+    el.add(new Option(name, value));
+}
+function toggle(key, name, checked, color) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox"; input.checked = checked;
+    if (color) label.style.color = color;
+    label.append(input, " " + name);
+    byId("layers").append(label);
+    checks[key] = input;
+}
+
+function visible([role, entity, layer]) {
+    return (!checks[role] || checks[role].checked) && (entity == null || checks[entity].checked)
+        && (!checks[layer] || checks[layer].checked);
+}
+
+function atStep(role, entity, layer) {
+    if (role === "original") return coords(arrow(state.prev.xyz[entity][step], model.Raw.xyz[entity][step]));
+    const path = model[role === "fitted" ? "Residual-guided" : role].xyz[entity];
+    if (role === "fitted") return coords(step ? arrow(path[step - 1], path[step]) : []);
+    if (layer === "markers") return coords([path[0], path.at(-1)]);
+    return coords([path[step]]);
+}
+
+function worldTraces() {
+    const type = webgl ? "scatter3d" : "scatter";
+    const traces = [];
+    dynamic = [];
+    const add = (name, meta, fields, moves = false) => {
+        if (moves) dynamic.push(traces.length);
+        traces.push({name, type, meta, visible: visible(meta), showlegend: false, ...fields});
+    };
+    add("Shared goal", ["markers", null], {...coords([state.goal]), mode: "markers",
+        marker: {size: 8, color: colors.markers, symbol: "diamond"}});
+    data.entities.forEach((name, i) => {
+        for (const method of methods) {
+            const color = colors[method], full = method + " · " + name;
+            add(full, [method, i], {...coords(model[method].xyz[i]), mode: "lines", text: steps.map(t => "t " + t),
+                line: {color, width: i === 0 ? 5 : 3.5, dash: dash[i]}, hovertemplate:
+                    "%{text}<br>(%{x:.4f}, %{y:.4f}" + (webgl ? ", %{z:.4f}" : "") + ") m"});
+            add(full + " · initial / final", [method, i, "markers"], {...atStep(method, i, "markers"), mode: "markers",
+                marker: {color, size: 5, symbol: ["square-open", "diamond-open"]}});
+            add(full + " · selected timestep", [method, i, "current"], {...atStep(method, i, "current"), mode: "markers",
+                marker: {color, size: i === 0 ? 6 : 5, symbol: "circle"}}, true);
+        }
+        for (const role of ["original", "fitted"]) {
+            add(name + " · " + role + " displacement", [role, i], {...atStep(role, i), mode: "lines",
+                line: {color: colors[role], width: 5}}, true);
+        }
+    });
+    return traces;
+}
+
+function timeTraces() {
+    const traces = [];
+    data.panels.forEach((panel, i) => {
+        const add = (role, y, label, entity = null, style = 0) => {
+            const meta = [role, entity];
+            traces.push({type: "scatter", mode: "lines", name: role + " · " + label, meta, visible: visible(meta),
+                         x: steps, y, xaxis: axis("x", i), yaxis: axis("y", i),
+                         line: {color: colors[role], width: 1.65, dash: dash[style]}});
+        };
+        for (const method of methods) {
+            const row = model[method];
+            if (panel === "aperture") add(method, row.aperture, "aperture");
+            if (panel === "goal") add(method, row.goal, data.goal_label, data.goal_entity);
+            if (panel === "nail") {
+                const path = row.xyz[2];
+                add(method, path.map(p => 1000 * (p[1] - path[0][1])), "nail +Y", 2);
+            }
+            if (panel.startsWith("xyz")) {
+                const j = Number(panel.at(-1));
+                ["X", "Y", "Z"].forEach((a, k) => add(method, row.xyz[j].map(p => p[k]), a, j, k));
+            }
+            const rawPanel = ["cross", "within"].includes(panel) && ["Real", "Raw"].includes(method);
+            const fitPanel = ["fitted", "position", "residual"].includes(panel) && ["Spline", "Residual-guided"].includes(method);
+            if (rawPanel || fitPanel) {
+                const curves = row[panel === "fitted" ? "cross" : panel];
+                curves.forEach((path, j) => add(method, path, data.entities[j], j, j));
+            }
+        }
+    });
+    return traces;
+}
+
+function cursors() {
+    return data.panels.map((_, i) => ({type:"line", xref:axis("x", i), yref:axis("y", i) + " domain",
+        x0:step, x1:step, y0:0, y1:1, line:{color:"#46687a", width:1, dash:"dot"}}));
+}
+
+function table() {
+    const entity = byId("metric-entity").value;
+    const bank = data.measures.primary[entity];
+    const fields = Object.values(data.metrics);
+    const stride = fields.length;
+    const read = (packed, group) => decode(packed).subarray(group * stride, (group + 1) * stride);
+    const rows = [read(bank.Real, state.e), read(bank.Raw, state.g), read(bank.Spline, state.g),
+                  read(data.measures.sweep[entity][state.gridIndex], state.g)];
+    const distance = entity !== "Aperture";
+    byId("metric-units").textContent = distance ?
+        "Distances in mm. Each difference uses the indicated number of sample indices." :
+        "Aperture is a normalized fraction in [0, 1].";
+    byId("metrics").replaceChildren(...fields.map((name, i) => {
+            if (rows.every(row => Number.isNaN(row[i]))) return null;
+            const tr = document.createElement("tr"), th = document.createElement("th");
+            th.scope = "row"; th.textContent = name; tr.append(th);
+            for (const row of rows) {
+                const cell = tr.insertCell();
+                cell.textContent = Number.isNaN(row[i]) ? "—" : (row[i] * (distance ? 1000 : 1)).toFixed(distance ? 2 : 5);
+            }
+            return tr;
+        }).filter(Boolean));
+}
+
+function worldLayout() {
+    const base = {margin: {l: 35, r: 10, t: 10, b: 35}, uirevision:"world", dragmode:"pan"};
+    const axes = Object.fromEntries(["x", "y", "z"].map((a, i) =>
+        [a + "axis", {title: a.toUpperCase() + " (m)", range:data.ranges[i], autorange:false}]));
+    return webgl ? {...base, scene: {...axes, aspectmode:"data", dragmode:"orbit", uirevision:"camera"}} :
+        {...base, xaxis:axes.xaxis, yaxis:{...axes.yaxis, scaleanchor:"x"}};
+}
+
+async function render() {
+    await selectRecords();
+    table();
+    byId("selection").textContent = "Archive episode " + data.episodes[state.e].source_id + " · group " +
+        state.g + " · λ = " + byId("lambda").value + " · β = " + byId("beta").value;
+    await Promise.all([Plotly.react(world, worldTraces(), worldLayout(), config),
+                       Plotly.react(chart, timeTraces(), {...data.layout, shapes:cursors()}, config)]);
+}
+
+async function seek(t) {
+    step = Math.max(0, Math.min(steps.length - 1, t));
+    slider.value = step;
+    byId("timestep-value").textContent = step + " / " + steps.at(-1);
+    const updates = dynamic.map(i => atStep(...world.data[i].meta));
+    const dims = webgl ? ["x", "y", "z"] : ["x", "y"];
+    const changes = Object.fromEntries(dims.map(a => [a, updates.map(row => row[a])]));
+    await Promise.all([Plotly.restyle(world, changes, dynamic), Plotly.relayout(chart, {shapes:cursors()})]);
+}
+
+function stop() {
+    token++;
+    playing = false;
+    byId("play").disabled = false;
+    byId("pause").disabled = true;
+}
+
+function enqueue(action) {
+    queue = queue.then(action).catch(error => {
+        stop();
+        byId("message").hidden = false;
+        byId("message").textContent = error.message;
+        console.error(error);
+    });
+    return queue;
+}
+
+function updateDraw(g) {
+    draw.replaceChildren();
+    data.episodes[episode.value].groups.forEach((id, i) => option(draw, id, "Draw " + (i + 1)));
+    if (g != null && data.episodes[episode.value].groups.includes(g)) draw.value = g;
+}
+
+async function init() {
+    const probe = document.createElement("canvas");
+    const context = probe.getContext("webgl");
+    webgl = Boolean(context);
+    context?.getExtension("WEBGL_lose_context")?.loseContext();
+    if (!webgl) {
+        byId("message").hidden = false;
+        byId("message").textContent = "WebGL is unavailable. Showing an interactive XY projection.";
+    }
+    data.episodes.forEach((e, i) => option(episode, i, (i + 1) + " · archive " + e.source_id));
+    const url = new URLSearchParams(location.search);
+    const requested = url.has("episode") ? Number(url.get("episode")) : 0;
+    episode.value = Number.isInteger(requested) && requested >= 0 && requested < data.episodes.length ? requested : 0;
+    updateDraw(url.has("group") ? Number(url.get("group")) : null);
+    ["lambda", "beta"].forEach((id, i) => {
+        for (const v of data.grid) option(byId(id), v, String(v));
+        byId(id).value = data.primary[i];
+    });
+    methods.forEach(method => toggle(method, method, true, colors[method]));
+    data.entities.forEach((name, i) => toggle(i, name, true));
+    toggle("original", "Original vectors", true, colors.original);
+    toggle("fitted", "Fitted vectors", true, colors.fitted);
+    toggle("markers", "Start, end & goal", true);
+    for (const name of [...data.entities, "Aperture"]) option(byId("metric-entity"), name, name);
+    await render();
+    controls.disabled = false;
+    for (const el of [episode, draw, byId("lambda"), byId("beta")]) {
+        el.addEventListener("change", () => {
+            stop();
+            if (el === episode) updateDraw();
+            if (el === episode || el === draw) {
+                step = 0;
+                slider.value = 0;
+                byId("timestep-value").textContent = "0 / " + steps.at(-1);
+            }
+            enqueue(render);
+        });
+    }
+    for (const el of Object.values(checks)) el.addEventListener("change", () => enqueue(() =>
+        Promise.all([world, chart].map(graph => Plotly.restyle(graph, {visible: graph.data.map(t => visible(t.meta))})))));
+    slider.addEventListener("input", () => {
+        stop();
+        const t = Number(slider.value);
+        enqueue(() => seek(t));
+    });
+    chart.on("plotly_click", event => {
+        stop();
+        enqueue(() => seek(Math.round(event.points[0].x)));
+    });
+    byId("metric-entity").addEventListener("change", table);
+    byId("pause").addEventListener("click", stop);
+    byId("play").addEventListener("click", async () => {
+        const current = ++token;
+        playing = true;
+        byId("play").disabled = true;
+        byId("pause").disabled = false;
+        if (step === steps.at(-1)) await enqueue(() => seek(0));
+        while (current === token && step < steps.at(-1)) {
+            await new Promise(resolve => setTimeout(resolve, 45));
+            if (current === token) await enqueue(() => seek(step + 1));
+        }
+        if (current === token) stop();
+    });
+}
+
+queue = init().catch(error => {
+    byId("message").hidden = false;
+    byId("message").textContent = error.message;
+    console.error(error);
+});
+</script>
+</body></html>

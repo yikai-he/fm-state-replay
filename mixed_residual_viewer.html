@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:">
+<title>@@TITLE@@ · FM-G trajectories</title>
+<style>
+@@STYLE@@
+.controls { position: sticky; top: 0; z-index: 3; margin-top: 12px; background: #f5f7f8; padding: 8px 0; }
+fieldset { margin: 0; border: 0; padding: 0; min-width: 0; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-bottom: 5px; }
+.toolbar button, .toolbar select { border: 1px solid #b9c9d1; border-radius: 4px; background: white; color: inherit; padding: 5px 8px; font: inherit; }
+.toolbar button:not(:disabled) { cursor: pointer; }
+.toolbar button:disabled { opacity: .46; }
+.toolbar input { accent-color: #147962; }
+#timestep { flex: 1; min-width: 110px; }
+#timestep-value { min-width: 5.2em; font-variant-numeric: tabular-nums; }
+#world { height: clamp(400px, 60vh, 640px); }
+figure figcaption { color: #455e6c; padding: 0 16px 10px; }
+summary { cursor: pointer; font-weight: 600; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+dd { margin: 0; overflow-wrap: anywhere; }
+#notice { color: #8d331e; }
+</style>
+<script>@@PLOTLY@@</script>
+</head>
+<body><main>
+<a href="index.html">All Sawyer CW5 tasks</a>
+<h1>@@TITLE@@</h1>
+<p class="muted">@@SOURCE@@</p>
+<p>The expert episode and FM-G pseudo-trajectory share a goal. Each generated current frame is sampled independently.</p>
+
+<div class="controls">
+<fieldset id="controls" disabled aria-label="Trajectory controls">
+  <div class="toolbar">
+    <label for="episode">Held-out expert episode</label><select id="episode"></select>
+    <label for="draw">FM-G replay draw</label><select id="draw"></select>
+    <label><input id="show-real" type="checkbox" checked> Expert</label>
+    <label><input id="show-generated" type="checkbox" checked> FM-G</label>
+    <label><input id="show-cross" type="checkbox" checked> FM-G cross-frame path</label>
+    <label><input id="show-within" type="checkbox" checked> Within-observation arrows</label>
+  </div>
+  <div class="toolbar">
+    <button id="play" type="button">Play</button><button id="pause" type="button">Pause</button>
+    <label for="timestep">Timestep</label><input id="timestep" type="range" min="0" max="199" value="0">
+    <output id="timestep-value" for="timestep">0 / 199</output>
+  </div>
+</fieldset>
+<small id="selection" class="muted"></small>
+<small id="history-status" class="muted" title="Exact agreement checks all 18 stored state components, including quaternion signs."></small>
+<p id="notice" role="status" hidden></p>
+</div>
+
+<figure aria-label="3D world coordinates in meters">
+  <div id="world"></div>
+  <figcaption>Squares mark starts, open diamonds mark ends, filled circles mark current positions, and open circles mark the saved previous positions. The gold diamond marks the shared goal. Dashed FM-G paths connect adjacent current samples. Arrows run from saved previous positions to current positions at the selected step and encode displacement in meters.</figcaption>
+</figure>
+
+<figure aria-label="Synchronized trajectory and action signals">
+  <div id="time-series"></div>
+  <figcaption>
+    Solid, dashed, and dotted curves identify X, Y, Z in position panels and TCP, Object 1, Object 2 in motion panels.
+    Actions come from the expert archive and the frozen FM-G policy. Cross-frame displacement is the magnitude of <code>current[t] − current[t−1]</code>.
+    Within-observation displacement is the magnitude of <code>current[t] − previous[t]</code>. History error is the positional gap
+    <code>‖previous[t] − current[t−1]‖</code>. Cross-frame displacement and history error begin at step 1.
+    Exact history agreement and smooth motion are separate measurements. The viewer shows observations rather than executed FM-G dynamics.
+  </figcaption>
+</figure>
+
+<details><summary>Data provenance</summary><dl id="provenance"></dl></details>
+</main>
+<script type="application/json" id="viewer-data">@@DATA@@</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("viewer-data").textContent);
+const world = byId("world"), chart = byId("time-series");
+const episode = byId("episode"), draw = byId("draw"), slider = byId("timestep");
+const controls = byId("controls");
+const steps = Array.from({length: data.steps}, (_, i) => i);
+const colors = {real: "#192c3c", generated: "#b54323", realArrow: "#4b8cb1", generatedArrow: "#147962"};
+const labels = {real: "Expert", generated: "FM-G pseudo-trajectory"};
+const axisDash = ["solid", "dash", "dot"];
+const generatedDash = ["dash", "dashdot", "dot"];
+const options = {responsive: true, displaylogo: false, toImageButtonOptions: {format: "png", scale: 2}};
+let series = {}, dynamic = [], step = 0, queue = Promise.resolve();
+let playing = false, timer, playbackToken = 0;
+let canRenderWorld = false;
+
+function decode(key) {
+    return new Float32Array(Uint8Array.from(atob(data[key]), char => char.charCodeAt(0)).buffer);
+}
+const records = {real: decode("real"), generated: decode("generated")};
+
+function unpack(role, group) {
+    const stride = 43;
+    const value = (t, column) => records[role][(group * data.steps + t) * stride + column];
+    const positions = shift => data.offsets.map(offset =>
+        steps.map(t => [0, 1, 2].map(axis => value(t, shift + offset + axis))));
+    const current = positions(0), previous = positions(18);
+    const normMm = (a, b) => 1000 * Math.hypot(...a.map((v, axis) => v - b[axis]));
+    return {
+        current, previous, aperture: steps.map(t => value(t, 3)),
+        actions: [0, 1, 2, 3].map(i => steps.map(t => value(t, 39 + i))),
+        cross: current.map(path => path.map((p, t) => t ? normMm(p, path[t - 1]) : null)),
+        within: current.map((path, i) => path.map((p, t) => normMm(p, previous[i][t]))),
+        gap: previous.map((path, i) => path.map((p, t) => t ? normMm(p, current[i][t - 1]) : null)),
+        exactHistory: steps.map(t => Array.from({length: 18}, (_, i) => i)
+            .every(i => value(t, 18 + i) === value(Math.max(t - 1, 0), i))),
+    };
+}
+
+function xyz(points) {
+    return Object.fromEntries(["x", "y", "z"].map((axis, i) => [axis, points.map(p => p === null ? null : p[i])]));
+}
+
+function arrow(tail, tip) {
+    const delta = tip.map((p, i) => p - tail[i]);
+    const length = Math.hypot(...delta);
+    if (!length) return [];
+    const direction = delta.map(v => v / length);
+    const side = Math.abs(direction[2]) < .9 ? [-direction[1], direction[0], 0] : [0, -direction[2], direction[1]];
+    const head = Math.min(length * .28, .018);
+    const wing = sign => tip.map((p, i) => p - head * direction[i] + sign * .45 * head * side[i] / Math.hypot(...side));
+    return [tail, tip, null, wing(-1), tip, wing(1), null];
+}
+
+function visible(role, layer) {
+    return byId(role === "real" ? "show-real" : "show-generated").checked
+        && (layer !== "cross-path" || byId("show-cross").checked)
+        && (layer !== "arrows" || byId("show-within").checked);
+}
+
+const hover3d = "%{text}<br>(%{x:.4f}, %{y:.4f}, %{z:.4f}) m<extra>%{fullData.name}</extra>";
+function worldTrace(role, layer, fields) {
+    return {type: "scatter3d", meta: [role, layer], visible: visible(role, layer), showlegend: false,
+            hovertemplate: hover3d, ...fields};
+}
+function atStep(role, layer, t) {
+    const row = series[role];
+    if (layer === "arrows") {
+        const points = [], text = [];
+        row.previous.forEach((path, i) => {
+            const vector = arrow(path[t], row.current[i][t]);
+            points.push(...vector);
+            text.push(...vector.map(() => `${data.entities[i]} · t ${t} · ${row.within[i][t].toFixed(2)} mm`));
+        });
+        return {...xyz(points), text, size: 2};
+    }
+    const paths = layer === "current" ? row.current : row.previous;
+    return {...xyz(paths.map(path => path[t])),
+            text: data.entities.map(name => `${name} · ${layer} · t ${t}`),
+            size: layer === "current" ? paths.map((_, i) => i ? 6 : 5 + 5 * row.aperture[t]) : 6};
+}
+
+function worldTraces(goal) {
+    const traces = [{type: "scatter3d", ...xyz([goal]), name: "Shared goal", mode: "markers",
+                     text: ["Shared physical goal"], hovertemplate: hover3d,
+                     marker: {size: 8, color: "#d69c31", symbol: "diamond"}}];
+    dynamic = [];
+    for (const [role, row] of Object.entries(series)) {
+        const color = colors[role], roleLabel = labels[role];
+        row.current.forEach((path, i) => {
+            traces.push(worldTrace(role, role === "generated" ? "cross-path" : "path", {
+                ...xyz(path), name: roleLabel + (role === "generated" ? " · cross-frame path" : " · path"),
+                mode: "lines", showlegend: i === 0,
+                text: steps.map(t => `${data.entities[i]} · t ${t}`),
+                line: {color, width: i === 0 ? 5 : 3.5, dash: (role === "generated" ? generatedDash : axisDash)[i]},
+            }));
+        });
+        traces.push(worldTrace(role, "endpoints", {
+            ...xyz(row.current.flatMap(path => [path[0], path[data.steps - 1]])),
+            name: `${roleLabel} · endpoints`, mode: "markers",
+            text: data.entities.flatMap(name => [`${name} · initial · t 0`, `${name} · final · t ${data.steps - 1}`]),
+            marker: {color, size: 6, symbol: row.current.flatMap(() => ["square-open", "diamond-open"])},
+        }));
+        for (const layer of ["current", "previous", "arrows"]) {
+            dynamic.push({index: traces.length, role, layer});
+            const {size, ...fields} = atStep(role, layer, step);
+            const arrowColor = colors[role + "Arrow"];
+            traces.push(worldTrace(role, layer, layer === "arrows" ? {
+                ...fields, name: `${roleLabel} · within-observation arrows`,
+                mode: "lines", line: {color: arrowColor, width: 5}, showlegend: true,
+            } : {
+                ...fields, name: `${roleLabel} · ${layer}`,
+                mode: "markers", marker: {color, size, symbol: layer === "current" ? "circle" : "circle-open",
+                                           line: {color: layer === "current" ? "white" : color, width: 1}},
+            }));
+        }
+    }
+    return traces;
+}
+
+function axis(base, index) {
+    return index ? base + (index + 1) : base;
+}
+function timeTraces() {
+    const traces = [];
+    data.panels.forEach((key, panel) => {
+        for (const [role, row] of Object.entries(series)) {
+            let curves;
+            if (key.startsWith("xyz")) {
+                const path = row.current[Number(key.at(-1))];
+                curves = ["X", "Y", "Z"].map((name, i) => [name, path.map(p => p[i])]);
+            } else if (key.startsWith("action")) {
+                curves = [[role === "real" ? "Expert action" : "Frozen policy action", row.actions[Number(key.at(-1))]]];
+            } else {
+                curves = key === "aperture" ? [["Aperture", row.aperture]]
+                    : row[key].map((values, i) => [data.entities[i], values]);
+            }
+            curves.forEach(([name, values], i) => traces.push({
+                type: "scatter", mode: "lines", x: steps, y: values, xaxis: axis("x", panel), yaxis: axis("y", panel),
+                name: `${labels[role]} · ${name}`, meta: [role, "signal"], visible: visible(role, "signal"),
+                line: {color: colors[role], dash: axisDash[i], width: 1.7, shape: "linear"},
+                hovertemplate: "t %{x}<br>%{y:.4f}<extra>%{fullData.name}</extra>", showlegend: false,
+            }));
+        }
+    });
+    return traces;
+}
+
+const worldLayout = {
+    template: "plotly_white", margin: {l: 5, r: 5, b: 5, t: 48}, uirevision: "world",
+    font: {family: "Arial, sans-serif", color: "#233440", size: 12},
+    legend: {orientation: "h", x: 0.02, y: 1.07, itemclick: false, itemdoubleclick: false},
+    scene: {aspectmode: "data", dragmode: "orbit", camera: {eye: {x: 1.27, y: -1.42, z: 1}},
+            ...Object.fromEntries(["x", "y", "z"].map((name, i) =>
+                [name + "axis", {title: name.toUpperCase() + " (m)", range: data.ranges[i]}]))},
+};
+const timeLayout = data.time_layout;
+timeLayout.shapes = data.panels.map((_, i) => ({
+    type: "line", xref: axis("x", i), yref: axis("y", i) + " domain",
+    x0: 0, x1: 0, y0: 0, y1: 1, line: {color: "#147962", width: 1, dash: "dot"},
+}));
+
+function display(t) {
+    step = t;
+    slider.value = t;
+    byId("timestep-value").textContent = t + " / " + slider.max;
+    byId("history-status").textContent = " · " + (t === 0 ? "Reset history" : "Exact history") +
+        " · " + Object.entries(series).map(([role, row]) =>
+            (role === "real" ? "Expert" : "FM-G") + (row.exactHistory[t] ? " matches" : " differs")).join(" · ");
+}
+
+async function renderStep(t) {
+    display(t);
+    const updates = {};
+    timeLayout.shapes.forEach((_, i) => {
+        updates[`shapes[${i}].x0`] = t;
+        updates[`shapes[${i}].x1`] = t;
+    });
+    const jobs = [Plotly.relayout(chart, updates)];
+    if (canRenderWorld) {
+        const points = dynamic.map(item => atStep(item.role, item.layer, t));
+        const values = Object.fromEntries(["x", "y", "z", "text"].map(key => [key, points.map(p => p[key])]));
+        values["marker.size"] = points.map(p => p.size);
+        jobs.push(Plotly.restyle(world, values, dynamic.map(item => item.index)));
+    }
+    await Promise.all(jobs);
+}
+
+function stop() {
+    playing = false;
+    playbackToken++;
+    clearTimeout(timer);
+    byId("play").disabled = false;
+    byId("pause").disabled = true;
+}
+
+function notice(message) {
+    byId("notice").textContent = message;
+    byId("notice").hidden = false;
+}
+
+function update(job) {
+    queue = queue.then(job).catch(error => {
+        stop();
+        notice("Viewer error: " + error.message);
+    });
+    return queue;
+}
+
+function playback() {
+    stop();
+    playing = true;
+    byId("play").disabled = true;
+    byId("pause").disabled = false;
+    const token = playbackToken;
+    const advance = async next => {
+        if (!playing || token !== playbackToken) return;
+        await update(() => token === playbackToken ? renderStep(next) : undefined);
+        if (!playing || token !== playbackToken) return;
+        if (next === data.steps - 1) stop();
+        else timer = setTimeout(() => advance(next + 1), 55);
+    };
+    void advance(step === data.steps - 1 ? 0 : step + 1);
+}
+
+function choose(rebuildDraws = false) {
+    const selected = Number(episode.value);
+    const bank = data.episodes[selected];
+    if (rebuildDraws) {
+        draw.replaceChildren(...bank.groups.map((group, i) =>
+            new Option(`Draw ${i + 1} of ${bank.groups.length} · group ${group + 1}`, group)));
+    }
+    const group = Number(draw.value);
+    series = {real: unpack("real", selected), generated: unpack("generated", group)};
+    byId("selection").textContent = `Expert episode ${bank.source_id} · configuration ${bank.config_id.slice(0, 12)} · ` +
+        `FM-G group ${group + 1} of ${data.generated_count} · goal [${bank.goal.map(v => v.toFixed(3)).join(", ")}] m`;
+    display(0);
+    timeLayout.shapes.forEach(shape => { shape.x0 = shape.x1 = 0; });
+    const jobs = [Plotly.react(chart, timeTraces(), timeLayout, options)];
+    if (canRenderWorld) jobs.push(Plotly.react(world, worldTraces(bank.goal), worldLayout, options));
+    return Promise.all(jobs);
+}
+
+function visibility() {
+    const updatePlot = graph => Plotly.restyle(graph, {
+        visible: graph.data.map(trace => trace.meta ? visible(...trace.meta) : true),
+    });
+    const jobs = [updatePlot(chart)];
+    if (canRenderWorld) jobs.push(updatePlot(world));
+    return Promise.all(jobs);
+}
+
+async function initialize() {
+    episode.replaceChildren(...data.episodes.map((row, i) => new Option(`Episode ${row.source_id}`, i)));
+    for (const [key, value] of Object.entries({
+        "Sources": "Saved observations_real, observations_A, expert_actions, and frozen_actions_A from the task samples.npz",
+        "Expert archive": data.source_archive, "Variant A sampling seed": String(data.source_seed),
+        "Stage 4 generator SHA-256": data.generator_sha256, "Stage 4 action policy SHA-256": data.policy_sha256,
+    })) {
+        const label = document.createElement("dt"), detail = document.createElement("dd");
+        label.textContent = key;
+        detail.textContent = value;
+        byId("provenance").append(label, detail);
+    }
+    try {
+        const canvas = document.createElement("canvas");
+        canRenderWorld = Boolean(canvas.getContext("webgl") || canvas.getContext("experimental-webgl"));
+    } catch (error) {
+        canRenderWorld = false;
+    }
+    if (!canRenderWorld) notice("The 3D view requires WebGL in this browser. The time-series panels are available.");
+    await choose(true);
+    episode.addEventListener("change", () => { stop(); update(() => choose(true)); });
+    draw.addEventListener("change", () => { stop(); update(() => choose()); });
+    for (const id of ["show-real", "show-generated", "show-cross", "show-within"]) {
+        byId(id).addEventListener("change", () => update(visibility));
+    }
+    slider.addEventListener("input", () => {
+        stop();
+        const t = Number(slider.value);
+        update(() => renderStep(t));
+    });
+    chart.on("plotly_click", event => {
+        stop();
+        const t = event.points[0]?.x;
+        if (Number.isInteger(t) && t >= 0 && t < data.steps) update(() => renderStep(t));
+    });
+    byId("play").addEventListener("click", playback);
+    byId("pause").addEventListener("click", stop);
+    stop();
+    controls.disabled = false;
+}
+initialize().catch(error => notice("Could not initialize the viewer: " + error.message));
+</script>
+</body>
+</html>

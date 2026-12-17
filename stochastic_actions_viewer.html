@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@TITLE@@ · CW5 action diagnostics</title>
+<style>
+@@STYLE@@
+.controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 14px 0; }
+.controls label { display: flex; flex-direction: column; font-size: 13px; font-weight: 600; }
+button, select { font: inherit; color: inherit; padding: 5px 8px; background: white; border: 1px solid #aebcc4; }
+.scrub { display: grid; grid-template-columns: auto 1fr 3ch; align-items: center; gap: 12px; }
+.scrub input { margin: 0; accent-color: #147962; min-width: 80px; width: 100%; }
+.detail { max-width: 540px; margin-top: 12px; background: white; border-collapse: collapse; }
+th, td { padding: 3px 12px; text-align: right; border-bottom: 1px solid #dfe6ea; }
+th:first-child { text-align: left; }
+</style>
+<script>@@PLOTLY@@</script>
+</head>
+<body>
+<main>
+<a href="index.html">All Sawyer CW5 tasks</a>
+<h1>@@TITLE@@ action diagnostics</h1>
+<p>Archived deterministic and stochastic General Policies on the same observations. Select a saved stage and input sequence.</p>
+<div class="controls">
+  <label>Checkpoint stage <select id="stage"></select></label>
+  <label>Observations <select id="corpus">
+    <option value="real">Held-out expert episodes</option>
+    <option value="generated">Variant A pseudo-trajectories</option>
+  </select></label>
+  <label>Goal and sequence <select id="sequence"></select></label>
+  <button type="button" id="play" aria-pressed="false">Play</button>
+</div>
+<div class="scrub">
+  <label for="time">Timestep</label><input id="time" type="range" min="0" max="199" value="0">
+  <output id="time-value" for="time">0</output>
+</div>
+<p id="source" class="muted"></p>
+<figure aria-label="Four synchronized action plots"><div id="actions"></div></figure>
+<p class="muted" id="interval-caption"></p>
+<table class="detail">
+  <thead><tr><th scope="col">At selected timestep</th><th scope="col">X</th><th scope="col">Y</th>
+    <th scope="col">Z</th><th scope="col">Grip</th></tr></thead>
+  <tbody id="values"></tbody>
+</table>
+</main>
+<script type="application/json" id="data">@@DATA@@</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const element = id => document.getElementById(id);
+const plot = element("actions"), stage = element("stage"), corpus = element("corpus"),
+  sequence = element("sequence"), cursor = element("time"), play = element("play");
+const components = ["X", "Y", "Z", "Gripper"];
+const steps = Array.from({length: data.steps}, (_, i) => i);
+const styles = {
+  reference: {label: "Reference label", color: "#192c3c", dash: "solid"},
+  archived: {label: "Archived deterministic", color: "#b54323", dash: "dot"},
+  median: {label: "Stochastic policy median", color: "#147962", dash: "solid"},
+  sample: {label: "One sampled action", color: "#5262ad", dash: "dot"},
+  p05: {label: "Empirical 5–95% interval", color: "#147962", dash: "solid"}
+};
+const cache = new Map(), episode = i => data.source_ids[i];
+let timer = null, timestep = 0, current, ready = false, drawing = false;
+let visibility = {};
+element("interval-caption").textContent =
+  `Shaded intervals span the empirical 5th to 95th percentiles of ${data.draws} independent draws per observation. Latent standard deviation is shown below in pre-tanh units.`;
+
+for (const value of Object.keys(data.stages)) stage.add(new Option(`Stage ${value}`, value));
+stage.selectedIndex = stage.options.length - 1;
+cursor.max = data.steps - 1;
+
+function packed() {
+  const key = `${stage.value}:${corpus.value}`;
+  if (!cache.has(key)) {
+    const bytes = Uint8Array.from(atob(data.stages[stage.value][corpus.value]), s => s.charCodeAt(0));
+    cache.set(key, new DataView(bytes.buffer));
+  }
+  return cache.get(key);
+}
+function read(field, dimension, time) {
+  const stride = 4 * data.fields.length;
+  const offset = (Number(sequence.value) * data.steps + time) * stride + field * 4 + dimension;
+  return current.getFloat32(offset * 4, true);
+}
+function selectSequences(goalIndex) {
+  sequence.replaceChildren();
+  if (corpus.value === "real") {
+    data.source_ids.forEach((id, i) => sequence.add(new Option(`Expert episode ${id}`, i)));
+    sequence.value = String(goalIndex);
+  } else {
+    const count = Array(data.source_ids.length).fill(0);
+    data.goal_for_group.forEach((i, group) =>
+      sequence.add(new Option(`Goal from expert ${episode(i)} · Draw ${++count[i]}`, group)));
+    sequence.value = String(data.goal_for_group.indexOf(goalIndex));
+  }
+}
+function selectedGoal(source) {
+  return source === "real" ? Number(sequence.value) : data.goal_for_group[Number(sequence.value)];
+}
+function markerShapes() {
+  return components.map((_, index) => {
+    const suffix = index ? index + 1 : "";
+    return {type: "line", xref: "x" + suffix, yref: "y" + suffix + " domain",
+            x0: timestep, x1: timestep, y0: 0, y1: 1, line: {width: 1, color: "#8497a2"}};
+  });
+}
+function renderTime(value, plotUpdate = true) {
+  timestep = Math.max(0, Math.min(data.steps - 1, Number(value)));
+  cursor.value = timestep;
+  element("time-value").textContent = timestep;
+  const fields = ["reference", "archived", "median", "sample", "latent_std"];
+  const labels = ["Reference", "Archived deterministic", "Policy median", "One draw", "Latent standard deviation"];
+  element("values").innerHTML = fields.map((field, row) => {
+    const index = data.fields.indexOf(field);
+    const values = components.map((_, dim) => `<td>${read(index, dim, timestep).toFixed(4)}</td>`).join("");
+    return `<tr><th scope="row">${labels[row]}</th>${values}</tr>`;
+  }).join("");
+  if (ready && !drawing && plotUpdate) {
+    drawing = true;
+    const position = timestep;
+    Plotly.relayout(plot, {shapes: markerShapes()}).finally(() => {
+      drawing = false;
+      if (position !== timestep) renderTime(timestep);
+    });
+  }
+}
+async function render() {
+  current = packed();
+  const source = corpus.value === "real";
+  const goal = data.goals[selectedGoal(corpus.value)].map(a => a.toFixed(3)).join(", ");
+  element("source").textContent = (source ? "Reference labels are the recorded expert actions."
+    : "Reference labels come from the final archived deterministic policy. The generated inputs share an expert goal.") +
+    ` Goal (${goal}) m.`;
+  const traces = [], annotations = [];
+  const layout = {grid: {rows: 2, columns: 2, pattern: "independent"}, height: 515,
+    margin: {l: 50, r: 28, t: 46, b: 45}, font: {family: "Arial, sans-serif", size: 12, color: "#233440"},
+    legend: {orientation: "h", y: -0.15}, hovermode: "x unified", uirevision: "actions"};
+  components.forEach((name, i) => {
+    const suffix = i ? i + 1 : "", xaxis = "x" + suffix, yaxis = "y" + suffix;
+    layout["xaxis" + suffix] = {range: [0, data.steps - 1], matches: i ? "x" : undefined};
+    layout["yaxis" + suffix] = {range: [-1.06, 1.06]};
+    annotations.push({text: name, xref: xaxis + " domain", yref: yaxis + " domain",
+                      x: 0, y: 1.025, xanchor: "left", yanchor: "bottom", showarrow: false});
+    for (const field of ["p05", "p95", "reference", "archived", "median", "sample"]) {
+      const style = styles[field === "p95" ? "p05" : field];
+      const fieldIndex = data.fields.indexOf(field);
+      traces.push({x: steps, y: steps.map(time => read(fieldIndex, i, time)), xaxis, yaxis,
+        type: "scatter", mode: "lines", name: style.label, legendgroup: style.label, visible: visibility[style.label] ?? true,
+        showlegend: i === 0 && field !== "p05", hoverinfo: field === "p05" ? "skip" : undefined,
+        hovertemplate: field === "p95" ? "90% interval upper bound %{y:.4f}<extra></extra>" : "%{y:.4f}",
+        line: {color: style.color, width: field.startsWith("p") ? 0 : 1.5, dash: style.dash},
+        fill: field === "p95" ? "tonexty" : "none", fillcolor: "rgba(20,121,98,0.19)"});
+    }
+  });
+  layout.annotations = annotations;
+  layout.shapes = markerShapes();
+  await Plotly.react(plot, traces, layout, {responsive: true, displaylogo: false});
+  if (!ready) {
+    plot.on("plotly_restyle", () => {
+      visibility = Object.fromEntries(plot.data.map(trace => [trace.legendgroup, trace.visible]));
+    });
+    ready = true;
+  }
+  renderTime(timestep);
+}
+function pause() {
+  clearInterval(timer);
+  timer = null;
+  play.textContent = "Play";
+  play.setAttribute("aria-pressed", "false");
+}
+play.addEventListener("click", () => {
+  if (timer !== null) return pause();
+  if (timestep === data.steps - 1) renderTime(0);
+  play.textContent = "Pause";
+  play.setAttribute("aria-pressed", "true");
+  timer = setInterval(() => {
+    renderTime(timestep + 1);
+    if (timestep === data.steps - 1) pause();
+  }, 65);
+});
+let previousCorpus = corpus.value;
+corpus.addEventListener("change", () => {
+  selectSequences(selectedGoal(previousCorpus));
+  previousCorpus = corpus.value;
+  render();
+});
+cursor.addEventListener("input", () => renderTime(cursor.value));
+stage.addEventListener("change", render);
+sequence.addEventListener("change", render);
+selectSequences(0);
+render();
+</script>
+</body>
+</html>

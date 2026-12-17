@@ -1,0 +1,17 @@
+/outputs/
+/.venv*/
+__pycache__/
+.pytest_cache/
+/expert-trajectories/
+/trajectories*/
+/colab/CW5_GPU.ipynb
+/.colab-*.yaml
+*.zip
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.log
+.env
+.env.*
+.ipynb_checkpoints/
