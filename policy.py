@@ -1,12 +1,13 @@
 """Task-headed General Policies, replay action relabeling and behavior cloning."""
 
 from copy import deepcopy
+from dataclasses import dataclass
 import math
 
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 
 from artifacts import restore_weights, save_checkpoint
 from data import ACTION_DIM, OBSERVATION_DIM, validate_features
@@ -14,6 +15,32 @@ from data import ACTION_DIM, OBSERVATION_DIM, validate_features
 KIND = "general_policy_multi_head_mse_v1"
 STOCHASTIC_KIND = "general_policy_multi_head_tanh_gaussian_v1"
 BOUNDARY = 1 - 1e-4
+
+
+@dataclass(frozen=True)
+class _HeadRoute:
+    """Active task heads and the row-to-head mapping for a validated batch."""
+
+    active: list[int]
+    ids: torch.Tensor
+    packed: bool = False
+
+    def project(self, heads, latent):
+        if len(self.active) == 1:
+            return heads[self.active[0]](latent)
+        if self.packed:
+            # Only include participating heads. A zero gradient would still let Adam move an absent head.
+            weight = torch.cat([heads[i].weight for i in self.active])
+            bias = torch.cat([heads[i].bias for i in self.active])
+            outputs = nn.functional.linear(latent, weight, bias).view(len(latent), len(self.active), ACTION_DIM)
+            columns = self.ids[:, None, None].expand(-1, 1, ACTION_DIM)
+            return outputs.gather(1, columns).squeeze(1)
+        # Keep the original per-head matrix shapes and row order for CPU reproducibility.
+        output = latent.new_empty((len(latent), ACTION_DIM))
+        for index in self.active:
+            rows = (self.ids == index).nonzero(as_tuple=True)[0]
+            output.index_copy_(0, rows, heads[index](latent.index_select(0, rows)))
+        return output
 
 
 class GeneralPolicy(nn.Module):
@@ -35,32 +62,26 @@ class GeneralPolicy(nn.Module):
         )
         self.mean_heads = nn.ModuleList(nn.Linear(hidden_dim, ACTION_DIM) for _ in self.task_order)
 
-    def _features(self, observations, task_ids):
-        ids = torch.as_tensor(task_ids, device=observations.device)
+    def _validate_inputs(self, observations, ids):
         if (observations.ndim not in (1, 2) or observations.shape[-1] != OBSERVATION_DIM
                 or ids.shape != observations.shape[:-1] or ids.dtype != torch.long
                 or ((ids < 0) | (ids >= len(self.task_order))).any()):
             raise ValueError("Expected 39D observations with one valid integer head ID each")
-        latent = self.shared_network(observations)
-        active = [ids.item()] if ids.ndim == 0 else ids.unique().tolist()
-        return latent, ids, active
 
-    @staticmethod
-    def _head_output(heads, latent, ids, active):
-        if len(active) == 1:
-            return heads[active[0]](latent)
-        # Heads absent from a batch must receive no Adam update.
-        output = latent.new_empty((len(latent), ACTION_DIM))
-        for index in active:
-            rows = (ids == index).nonzero(as_tuple=True)[0]
-            output.index_copy_(0, rows, heads[index](latent.index_select(0, rows)))
-        return output
+    def _features(self, observations, task_ids):
+        if isinstance(task_ids, _HeadRoute):
+            return self.shared_network(observations), task_ids
+        ids = torch.as_tensor(task_ids, device=observations.device)
+        self._validate_inputs(observations, ids)
+        active = [ids.item()] if ids.ndim == 0 else ids.unique().tolist()
+        return self.shared_network(observations), _HeadRoute(active, ids)
 
     def _bounded(self, latent_action):
         return self.action_low + (latent_action.tanh() + 1) * 0.5 * (self.action_high - self.action_low)
 
     def forward(self, observations, task_ids):
-        return self._bounded(self._head_output(self.mean_heads, *self._features(observations, task_ids)))
+        latent, route = self._features(observations, task_ids)
+        return self._bounded(route.project(self.mean_heads, latent))
 
     @torch.no_grad()
     def act(self, observation, task_id, *, mode="deterministic", generator=None):
@@ -129,9 +150,9 @@ class StochasticGeneralPolicy(GeneralPolicy):
 
     def distribution(self, observations, task_ids):
         """Return latent means and clamped log standard deviations."""
-        features = self._features(observations, task_ids)
-        mean = self._head_output(self.mean_heads, *features)
-        log_std = self._head_output(self.log_std_heads, *features)
+        latent, route = self._features(observations, task_ids)
+        mean = route.project(self.mean_heads, latent)
+        log_std = route.project(self.log_std_heads, latent)
         return mean, log_std.clamp(self.distribution_settings["min_log_std"],
                                    self.distribution_settings["max_log_std"])
 
@@ -216,36 +237,71 @@ class BalancedReplaySampler:
         return iter(torch.stack(rows, dim=1).flatten().tolist())
 
 
+def _bc_routes(task_ids, batch_size, device):
+    """Plan batches on CPU so CUDA forward passes never need to read task IDs back."""
+    batches = task_ids.split(batch_size)
+    if device.type == "cuda":
+        return _packed_routes(batches, device)
+    return [_HeadRoute(batch.unique().tolist(), batch) for batch in batches]
+
+
+def _packed_routes(batches, device):
+    # Map possibly nonconsecutive task IDs to local columns, then upload one vector per epoch.
+    active, columns = [], []
+    for batch in batches:
+        tasks, inverse = torch.unique(batch, return_inverse=True)
+        active.append(tasks.tolist())
+        columns.append(inverse)
+    indices = torch.cat(columns).to(device).split([len(batch) for batch in batches])
+    return [_HeadRoute(tasks, ids, packed=True) for tasks, ids in zip(active, indices, strict=True)]
+
+
+def _bc_batches(dataset, task_ids, loader, batch_size):
+    # Consume the full loader so its seeded sampler advances exactly as in the original mini-batch loop.
+    rows, = loader
+    device = dataset[0].device
+    routes = _bc_routes(task_ids.index_select(0, rows), batch_size, device)
+    rows = rows.to(device)
+    batches = [tensor.index_select(0, rows).split(batch_size) for tensor in dataset]
+    return zip(routes, *batches, strict=True)
+
+
 def fit_bc(policy, train, validation, *, epochs, batch_size, learning_rate, seed, current_task_id=None,
            sample_weights=None, keep_last=False, save_final=None, progress=None, balanced_replay=False):
     """Train with fresh Adam. By default select the epoch with lowest validation action MSE."""
     device = policy.action_low.device
+    cuda = device.type == "cuda"
     for observations, actions, task_ids in (train, validation):
         validate_features(observations, OBSERVATION_DIM)
         validate_features(actions, ACTION_DIM)
+        policy._validate_inputs(observations, task_ids)
         if len(observations) != len(actions) or (actions.abs() > 1).any():
             raise ValueError("Expected one bounded action per observation")
+    train_ids, validation_ids = train[2].cpu(), validation[2].cpu()
+    train_route, = _bc_routes(train_ids, len(train_ids), device)
+    validation_route, = _bc_routes(validation_ids, len(validation_ids), device)
     train = tuple(tensor.to(device) for tensor in train)
     validation = tuple(tensor.to(device) for tensor in validation)
     stochastic = policy.policy_type == StochasticGeneralPolicy.policy_type
-    dataset = train
+    dataset = train[:2]
     if sample_weights is not None:
         if (stochastic or sample_weights.shape != (len(train[0]),) or sample_weights.dtype != torch.float32
                 or not torch.isfinite(sample_weights).all() or (sample_weights <= 0).any()
                 or not math.isclose(sample_weights.mean().item(), 1, abs_tol=1e-6)):
             raise ValueError("Deterministic BC weights must be positive, finite, aligned and have mean one")
-        dataset = (*train, sample_weights.to(device))
+        dataset = (*dataset, sample_weights.to(device))
     sampler = None
     if balanced_replay:
         if batch_size % 2 or current_task_id is None:
             raise ValueError("Balanced replay requires an even batch size and a current task")
-        sampler = BalancedReplaySampler(train[2], current_task_id, seed)
-    loader = DataLoader(TensorDataset(*dataset), batch_size=batch_size, shuffle=sampler is None, sampler=sampler,
+        sampler = BalancedReplaySampler(train_ids, current_task_id, seed)
+    # Sample only row numbers. Gather each resident tensor once, including any repeated replay rows.
+    loader = DataLoader(range(len(train_ids)), batch_size=len(train_ids), shuffle=sampler is None, sampler=sampler,
                         generator=torch.Generator().manual_seed(seed))
     optimizer = torch.optim.Adam(policy.parameters(), lr=learning_rate)
 
-    def mse(observations, actions, task_ids):
-        return nn.functional.mse_loss(policy(observations, task_ids), actions)
+    def mse(partition, route):
+        return nn.functional.mse_loss(policy(partition[0], route), partition[1])
 
     def partitions(task_ids):
         current = task_ids == current_task_id
@@ -268,8 +324,9 @@ def fit_bc(policy, train, validation, *, epochs, batch_size, learning_rate, seed
     def metrics():
         if stochastic:
             details = {}
-            for name, (observations, actions, ids) in (("train", train), ("validation", validation)):
-                mean, log_std = policy.distribution(observations, ids)
+            for name, (observations, actions, ids), route in (("train", train, train_route),
+                                                             ("validation", validation, validation_route)):
+                mean, log_std = policy.distribution(observations, route)
                 nll = censored_action_nll(mean, log_std, actions)
                 if not (torch.isfinite(nll).all() and torch.isfinite(log_std).all() and torch.isfinite(mean).all()):
                     raise FloatingPointError(f"Nonfinite stochastic BC metric on {name}")
@@ -279,7 +336,7 @@ def fit_bc(policy, train, validation, *, epochs, batch_size, learning_rate, seed
             return dict(train_loss=details["train"]["all"]["mse"], validation_loss=details["validation"]["all"]["mse"],
                         train_nll=details["train"]["all"]["nll"], validation_nll=details["validation"]["all"]["nll"],
                         partitions=details)
-        losses = dict(train_loss=mse(*train).item(), validation_loss=mse(*validation).item())
+        losses = dict(train_loss=mse(train, train_route).item(), validation_loss=mse(validation, validation_route).item())
         if not all(map(math.isfinite, losses.values())):
             raise FloatingPointError("Nonfinite BC loss")
         return losses
@@ -302,23 +359,28 @@ def fit_bc(policy, train, validation, *, epochs, batch_size, learning_rate, seed
     updates = best_epoch = samples_seen = 0
     for epoch in range(1, epochs + 1):
         policy.train()
-        for batch in loader:
-            observations, actions, task_ids = batch[:3]
+        epoch_losses = []
+        for route, observations, actions, *weights in _bc_batches(dataset, train_ids, loader, batch_size):
             optimizer.zero_grad(set_to_none=True)
             if stochastic:
-                mean, log_std = policy.distribution(observations, task_ids)
+                mean, log_std = policy.distribution(observations, route)
                 loss = censored_action_nll(mean, log_std, actions).mean()
             elif sample_weights is not None:
-                per_sample_loss = (policy(observations, task_ids) - actions).square().mean(dim=-1)
-                loss = (batch[3] * per_sample_loss).mean()
+                per_sample_loss = (policy(observations, route) - actions).square().mean(dim=-1)
+                loss = (weights[0] * per_sample_loss).mean()
             else:
-                loss = mse(observations, actions, task_ids)
-            if not torch.isfinite(loss):
+                loss = nn.functional.mse_loss(policy(observations, route), actions)
+            if cuda:
+                epoch_losses.append(loss.detach())
+            elif not torch.isfinite(loss):
                 raise FloatingPointError("Nonfinite BC loss")
             loss.backward()
             optimizer.step()
             updates += 1
             samples_seen += len(observations)
+        # Check every CUDA loss with one host synchronization before metrics or checkpoint selection.
+        if cuda and not torch.isfinite(torch.stack(epoch_losses)).all():
+            raise FloatingPointError("Nonfinite BC loss")
         if keep_last and epoch != epochs:
             continue
         policy.eval()

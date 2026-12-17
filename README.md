@@ -80,6 +80,8 @@ OMP_NUM_THREADS=1 ../continual-learning/.venv-cw5-cpu/bin/python -B train.py \
 
 `--config` accepts a single YAML file. Input paths resolve relative to that file. Training verifies each arriving SAC expert archive and its split report.
 
+The default `device: cpu` works with a CPU-only PyTorch installation. Setting `device: cuda` enables the GPU path used by Colab. BC uses the same seeded sampler on both devices, gathers the shuffled rows once per epoch and keeps the final partial batch. CPU training retains the original per-head computation. CUDA batches combine only the active heads into one linear projection per output type. Absent heads receive no Adam update. Floating-point rounding can differ from earlier GPU runs. CUDA checks all batch losses together at the end of each epoch before checkpoint selection. Each stage's `report.json` records `bc_seconds` and `bc.actual_gradient_updates`.
+
 Training shows live BC and FM progress bars with epoch counts, train and validation losses, elapsed time and estimated remaining time. Evaluation prints the cumulative R matrix and forgetting metrics after each stage. For an offline run, start a separate terminal here to follow completed stages. The watcher skips saved evaluations on restart and waits until the next training report appears. Stop it with Ctrl+C if training stops early.
 
 ```bash
