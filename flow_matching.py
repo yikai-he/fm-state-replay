@@ -5,7 +5,6 @@ import math
 
 import torch
 from torch import nn
-from torchdiffeq import odeint
 
 from artifacts import restore_weights, save_checkpoint
 from data import (
@@ -86,6 +85,8 @@ class FlowMatching(nn.Module):
 
     @torch.no_grad()
     def sample(self, timesteps, task_ids, goals, *, seed, batch_size):
+        from torchdiffeq import odeint  # Real replay never needs the ODE solver.
+
         self.validate_conditions(timesteps, task_ids, goals, len(task_ids))
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("Expected a positive sampling batch size")

@@ -413,6 +413,45 @@ class FMReplayTests(unittest.TestCase):
                 cfg = train.load_config(PROJECT / preset, smoke=True)
                 self.check_isolated_training(root, cfg, representation)
 
+    def test_real_per_task_keeps_the_same_expert_rows_across_stages_and_widths(self):
+        tasks = [*TASKS, "faucet-close-v3"]
+        entries = {task: make_archive(self.root, task) for task in tasks}
+        cfg = train.load_config(PROJECT / "config.yaml", smoke=True)
+        cfg.update(tasks=tasks, stages=3, current_budget=3, replay_budget=3, data_root=str(self.root),
+                   real_replay=True, real_per_task=True)
+        cfg.pop("generator")
+        reference = None
+        for width in (256, 512):
+            root = self.root / str(width)
+            root.mkdir()
+            cfg["bc"]["hidden_dim"] = width
+            with (patch.object(train, "FlowMatching", side_effect=AssertionError),
+                  patch.object(train, "relabel_actions", side_effect=AssertionError),
+                  patch.object(train, "fit_bc", wraps=train.fit_bc) as fit):
+                reports = list(train.train_stages(cfg, entries, root))
+            self.assertFalse(list(root.rglob("generator.pt")))
+            self.assertFalse(list(root.rglob("replay_*.npz")))
+            original = {}
+            for stage, report in enumerate(reports):
+                original[tasks[stage]] = report["splits"][tasks[stage]]
+                self.assertEqual(report["splits"], original)
+                self.assertEqual(report["historical_allocation"], dict.fromkeys(tasks[:stage], 3))
+                for partition, count in ((1, 400), (2, 200)):
+                    obs, actions, ids = fit.call_args_list[stage].args[partition]
+                    self.assertTrue(torch.equal(ids, torch.arange(stage + 1).repeat_interleave(count)))
+                    for index, previous in enumerate(fit.call_args_list[:stage]):
+                        rows = ids == index
+                        earlier = previous.args[partition]
+                        self.assertTrue(obs[rows].equal(earlier[0][earlier[2] == index]))
+                        self.assertTrue(actions[rows].equal(earlier[1][earlier[2] == index]))
+            policy, _ = GeneralPolicy.load(root / f"stage_2_{tasks[2]}/policy.pt")
+            self.assertEqual([layer.out_features for layer in policy.shared_network
+                              if isinstance(layer, torch.nn.Linear)], [width] * 4)
+            comparison = (original, [report["bc"]["actual_gradient_updates"] for report in reports])
+            if reference is not None:
+                self.assertEqual(reference, comparison)
+            reference = comparison
+
     def check_isolated_training(self, root, cfg, representation):
         entries = {task: make_archive(root, task) for task in TASKS}
         cfg.update(tasks=TASKS, current_budget=3, replay_budget=2, data_root=str(root))

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = "expert-trajectories"
@@ -63,7 +63,8 @@ def prepare_evaluator():
     return python
 
 
-def run_gpu(*, seed=0, smoke=False, eval_workers=0):
+def run_gpu(*, seed=0, smoke=False, eval_workers=0, real_policy_width=None):
+    """Keep the original FM invocation for existing notebooks. Real runs are bundled together below."""
     import torch
     import yaml
     from importlib.metadata import version
@@ -75,20 +76,29 @@ def run_gpu(*, seed=0, smoke=False, eval_workers=0):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain", "-uno"], cwd=ROOT):
         raise RuntimeError("Tracked files have local edits. Commit or reconcile them before training.")
-    eval_python = prepare_evaluator()
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    packages = ["torch", "numpy", "scipy"]
+    if real_policy_width is None:
+        prefix = "smoke" if smoke else "cw5-expert-fm-per-task"
+        replay = ["--fm-per-task"]
+        packages.append("torchdiffeq")
+    else:
+        if (cfg["current_budget"], cfg["replay_budget"]) != (30, 30) or "policy" in cfg:
+            raise ValueError("对照实验需要每任务 30 条真实轨迹和确定性策略。")
+        prefix = ("smoke" if smoke else "cw5-expert") + f"-real-per-task-4x{real_policy_width}"
+        replay = ["--real-per-task", "--policy-width", str(real_policy_width)]
+    eval_python = prepare_evaluator()
     cfg["device"] = "cuda"
     (ROOT / ".colab-gpu.yaml").write_text(yaml.safe_dump(cfg))
-    prefix = "smoke" if smoke else "cw5-expert-fm-per-task"
     name = f"{prefix}-seed{seed}-{commit[:8]}-{time.time_ns()}"
     out = ROOT / "outputs" / name
     runtime = dict(commit=commit, gpu=torch.cuda.get_device_name(0), cuda=torch.version.cuda,
-                   **{key: version(key) for key in ("torch", "numpy", "scipy", "torchdiffeq")})
+                   **{key: version(key) for key in packages})
     print(runtime, "\n", out, flush=True)
     print("已启用逐阶段评估，每个 Stage 结束后打印任务成功率和累计 R 矩阵。", flush=True)
     # train.py waits for evaluate.py to print the cumulative R matrix before advancing.
     cmd = [sys.executable, "-Bu", "train.py", "--config", ".colab-gpu.yaml", "--run", name,
-           "--seed", str(seed), "--fm-per-task", "--eval-python", str(eval_python)]
+           "--seed", str(seed), *replay, "--eval-python", str(eval_python)]
     # The pinned 8b4681b3 notebook loads this helper with its original serial train.py.
     if eval_workers:
         cmd.extend(["--eval-workers", str(eval_workers)])
@@ -114,8 +124,66 @@ def run_gpu(*, seed=0, smoke=False, eval_workers=0):
     final = zip(matrix["tasks"], matrix["R"][-1], strict=True)
     print("最终成功率", "  ".join(f"{task} {rate:.1%}" for task, rate in final), flush=True)
     print("Saved R matrix", matrix_path, flush=True)
-    if not smoke:
+    if not smoke and real_policy_width is None:
         from google.colab import files
         path = shutil.make_archive(str(ROOT.parent / name), "zip", ROOT, "outputs/" + name)
         files.download(path)
     return out
+
+
+def compare_real_runs(runs):
+    """Check that the policy width is the only setting that differs between runs."""
+    reference = None
+    results = {}
+    for width, out in runs.items():
+        cfg = json.loads((out / "config.json").read_text())
+        if (not cfg.get("real_per_task") or not cfg.get("real_replay") or "generator" in cfg
+                or cfg["bc"].pop("hidden_dim") != width):
+            raise ValueError(f"Unexpected real policy configuration in {out}")
+        splits, updates = {}, []
+        for stage, task in enumerate(cfg["tasks"][:cfg["stages"]]):
+            report = json.loads((out / f"stage_{stage}_{task}/report.json").read_text())
+            splits[task] = report["splits"][task]
+            if (report["splits"] != splits or not report.get("real_replay")
+                    or len(splits[task]["train_ids"]) != 24 or len(splits[task]["validation_ids"]) != 6
+                    or set(report["replay"]) != set(cfg["tasks"][:stage])
+                    or any(row["source"] != "sac_episodes" or row["units"] != 30
+                           for row in report["replay"].values())):
+                raise ValueError(f"Real trajectories changed at stage {stage} in {out}")
+            updates.append(report["bc"]["actual_gradient_updates"])
+        if reference is not None and reference != (cfg, splits, updates):
+            raise ValueError("两组设置、轨迹划分或更新次数不一致，已停止比较。")
+        reference = (cfg, splits, updates)
+        matrix = json.loads((out / "evaluation/success-matrix.json").read_text())
+        metrics = matrix["metrics_by_stage"][str(cfg["stages"] - 1)]
+        results[width] = dict(run=out.name, **metrics,
+                              final_success=dict(zip(matrix["tasks"], matrix["R"][-1], strict=True)))
+        print(f"4×{width}  最终 AP {metrics['average_performance']:.1%}  遗忘率 {metrics['forgetting']:.1%}")
+    summary = dict(policies=results)
+    if len(results) == 2:
+        delta = 100 * (results[512]["average_performance"] - results[256]["average_performance"])
+        summary["ap_512_minus_256_percentage_points"] = delta
+        print(f"最终 AP 差值（512 − 256）{delta:+.2f} 个百分点")
+    return summary
+
+
+def run_real_policies(*, widths=(256, 512), seed=0, smoke=False, eval_workers=0):
+    """Train each width from scratch with the same real SAC episodes and evaluation bank."""
+    if widths not in ((256,), (512,), (256, 512)):
+        raise ValueError("请选择 4×256、4×512 或两者对照。")
+    runs = {width: run_gpu(seed=seed, smoke=smoke, eval_workers=eval_workers, real_policy_width=width)
+            for width in widths}
+    summary = compare_real_runs(runs)
+    if not smoke:
+        from google.colab import files
+        label = "-".join(f"4x{w}" for w in widths)
+        path = ROOT.parent / f"cw5-real-per-task-{label}-seed{seed}-{time.time_ns()}.zip"
+        with ZipFile(path, "x", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("comparison.json", json.dumps(dict(seed=seed, **summary), indent=2))
+            for out in runs.values():
+                for file in out.rglob("*"):
+                    if file.is_file():
+                        archive.write(file, file.relative_to(ROOT))
+        print("实验结果", path)
+        files.download(str(path))
+    return runs

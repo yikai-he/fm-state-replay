@@ -134,9 +134,11 @@ def epoch_progress(label, epochs):
     return update
 
 
-def retain_episodes(memory, stage, observations, actions, split, budget, seed):
+def retain_episodes(memory, stage, observations, actions, split, budget, seed, *, per_task=False):
     """Keep nested prefixes of the seeded archive order, separately for train and validation."""
-    for index, units in enumerate(replay_allocation(stage + 1, budget)):
+    for index, units in enumerate(replay_allocation(stage + 1, budget, per_task=per_task)):
+        if per_task and index != stage:
+            continue  # The quota never shrinks and the original episodes stay in memory.
         if not units:
             memory.pop(index, None)
             continue
@@ -167,8 +169,10 @@ def train_stages(cfg, entries, output):
                                          **{k: v for k, v in cfg["policy"].items() if k != "type"}).to(device)
     else:
         policy = GeneralPolicy(tasks, cfg["bc"]["hidden_dim"]).to(device)
+    print(f"BC policy: 4x{policy.hidden_dim}, {sum(p.numel() for p in policy.parameters()):,} parameters", flush=True)
     representation = cfg.get("state_representation", MIXED_RESIDUAL)
     real = cfg.get("real_replay", False)
+    per_task = cfg.get("real_per_task" if real else "fm_per_task", False)
     memory = {}
     flow = None if real else FlowMatching(len(tasks), cfg["generator"]["integration_steps"], state_representation=representation).to(device)
     bc_settings = {key: value for key, value in cfg["bc"].items() if key != "hidden_dim"}
@@ -189,7 +193,7 @@ def train_stages(cfg, entries, output):
         training_datasets[task] = entry["sha256"]
 
         groups, replay_reports, splits = [], {}, {}
-        allocation = replay_allocation(stage, cfg["replay_budget"], per_task=cfg.get("fm_per_task", False))
+        allocation = replay_allocation(stage, cfg["replay_budget"], per_task=per_task)
         print(f"  Current {cfg['current_budget']}/{len(observations)} "
               f"({len(split[0])} train, {len(split[1])} validation)  Replay {sum(allocation)}", flush=True)
         if real:
@@ -202,7 +206,8 @@ def train_stages(cfg, entries, output):
                 replay_reports[name] = dict(source="sac_episodes", archive_sha256=training_datasets[name],
                                             units=len(obs))
             if stage + 1 < cfg["stages"]:
-                retain_episodes(memory, stage, observations, actions, split, cfg["replay_budget"], seed)
+                retain_episodes(memory, stage, observations, actions, split, cfg["replay_budget"], seed,
+                                per_task=per_task)
             banks.clear()
         elif stage:
             if stochastic:
@@ -322,8 +327,11 @@ def main():
     parser.add_argument("--run", required=True, help="Fresh run name under outputs/")
     parser.add_argument("--smoke", action="store_true", help="Two stages, one epoch per model and one rollout per cell")
     parser.add_argument("--seed", type=int, help="Override the sampling and training seed")
+    parser.add_argument("--policy-width", type=int, choices=(256, 512), help="Width of all four BC hidden layers")
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument("--real-replay", action="store_true", help="Replay stored expert episodes without FM")
+    replay.add_argument("--real-per-task", action="store_true",
+                        help="Keep replay_budget real expert episodes per historical task without FM")
     replay.add_argument("--fm-per-task", action="store_true",
                         help="Generate replay_budget FM groups for each earlier task at every stage")
     parser.add_argument("--balanced-replay", action="store_true",
@@ -335,6 +343,11 @@ def main():
     if args.eval_workers < 0:
         parser.error("--eval-workers must be nonnegative")
     cfg = load_config(args.config, args.smoke)
+    if args.policy_width is not None:
+        cfg["bc"]["hidden_dim"] = args.policy_width
+    if args.real_per_task:
+        cfg["real_per_task"] = True
+        print(f"Real replay: {cfg['replay_budget']} SAC episodes per historical task", flush=True)
     if args.fm_per_task:
         cfg["fm_per_task"] = True
         print(f"FM replay: {cfg['replay_budget']} groups per historical task", flush=True)
@@ -358,7 +371,7 @@ def main():
         raise ValueError("Configuration, Sawyer data manifest and benchmark protocol must agree")
 
     cfg["expert_source"] = "sac"
-    if args.real_replay:
+    if args.real_replay or args.real_per_task:
         if cfg["replay_budget"] > cfg["current_budget"]:
             parser.error("Real replay requires replay_budget <= current_budget")
         cfg.pop("generator")

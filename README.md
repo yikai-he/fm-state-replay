@@ -2,15 +2,17 @@
 
 FM-G is an offline continual learner for Sawyer CW5. A conditioned Flow Matching model generates historical state pairs or single frames. The selected General Policy from the preceding stage assigns actions after reconstruction to native 39D observations.
 
-## Colab quick start
+## Colab quick start · real SAC policy-width comparison
 
 [Open GitHub_GPU.ipynb in Colab](https://colab.research.google.com/github/yikai-he/fm-state-replay/blob/main/colab/GitHub_GPU.ipynb)
 
-1. Select a GPU runtime and run the first code cell. It clones `main` or fast-forwards the existing checkout and reloads `colab/session.py`. It uses Colab's PyTorch and installs `torchdiffeq==0.2.5` if missing.
+1. Reopen the link if you have the earlier FM notebook open. Select a GPU runtime and run the first code cell. It clones `main` or fast-forwards the existing checkout and reloads `colab/session.py`.
 2. Provide the private `cw5-data.zip` in the data cell, either by uploading it or by setting `USE_DRIVE = True` with that file in MyDrive. The helper checks the expected ZIP hash. Data, SAC weights, historical experiments and the sibling project are external to this repository. For a different library, supply a compatible `expert-trajectories/` directory in the checkout before running the data cell.
-3. Set `SEED` in the last Colab form (default 1). Leave `EVAL_WORKERS = 0` for automatic CPU parallelism, use `1` for serial evaluation or specify a worker count. Enable `RUN_SMOKE` for a two-stage check or `RUN_FULL` for all five stages. With both enabled, the check runs first. To repeat the experiment in the same runtime, change `SEED` and rerun only this cell.
+3. Keep `POLICIES = "4x256 + 4x512"` to train both widths from scratch with the same `SEED` (default 0), or select one width. Enable `RUN_SMOKE` for a two-stage check or `RUN_FULL` for all five stages. With both enabled, the check runs first. Leave `EVAL_WORKERS = 0` for automatic CPU parallelism. To repeat with a different seed, change `SEED` and rerun the last cell.
 
-On the first run the launcher uses uv to prepare a separate Python 3.12 environment with CPU PyTorch and the simulator versions from `evaluation.json`. Colab keeps its existing GPU training environment. After each stage, the selected policy runs on every learned task for 50 episodes per task (one in smoke mode). The notebook prints the cumulative R matrix, average performance and forgetting before training continues. The downloaded full-run ZIP includes `evaluation/stage-*.json` and `evaluation/success-matrix.json`. The [fixed revision notebook](colab/GitHub_GPU_seed1.ipynb) retains the original serial evaluator at `8b4681b3`.
+On the first run the launcher uses uv to prepare a separate Python 3.12 environment with CPU PyTorch and the simulator versions from `evaluation.json`. Colab keeps its existing GPU training environment. After each stage, the selected policy runs on every learned task for 50 episodes per task (one in smoke mode). The notebook prints the cumulative R matrix, average performance and forgetting before training continues. The launcher checks the resolved settings, trajectory IDs and update counts across widths and reports the final AP difference in percentage points (512 minus 256). One full-run ZIP contains `comparison.json` and each run's selected policies, reports and evaluation matrices.
+
+The [FM notebook](https://colab.research.google.com/github/yikai-he/fm-state-replay/blob/main/colab/GitHub_GPU_FM.ipynb) retains the earlier 30-group FM experiment. The [fixed revision notebook](colab/GitHub_GPU_seed1.ipynb) retains the serial evaluator at `8b4681b3`.
 
 After pushing code changes to `main`, rerun the first code cell in the same runtime. It preserves local data and outputs. Start a fresh training run to use the new code. Reopen the notebook link for changes to notebook cells themselves.
 
@@ -103,7 +105,23 @@ python -B train.py --config config.yaml --run cw5-expert-fm-30-per-task-seed0 \
 
 With `--fm-per-task`, each arriving task uses 30 real SAC episodes. Every earlier task gets 30 freshly generated groups at each stage. The previous BC policy supplies their actions. Each group samples 200 timestep-conditioned states independently, with one reference goal per group drawn with replacement from that task's training goals. Each task contributes 24 training and 6 validation groups. Total groups grow from 30 to 150 over CW5, increasing the number of updates per epoch. Without the flag, FM shares the replay budget across all earlier tasks.
 
-## Real-trajectory comparison
+## Real trajectories · 30 episodes per task
+
+The main Colab notebook uses the following two commands with GPU training and the pinned CPU evaluator. The same commands work locally with the CPU preset.
+
+```bash
+for width in 256 512
+do
+  python -B train.py --config config.yaml --seed 0 --real-per-task --policy-width "$width" \
+    --run "cw5-expert-real-per-task-4x${width}-seed0" --eval-python ../continual-learning/.venv/bin/python
+done
+```
+
+Each task contributes 30 real SAC expert episodes when it arrives. The same 24 training and 6 validation episodes stay in their original partitions at every later stage. The five stages therefore use 30, 60, 90, 120 and 150 episodes. At the final stage there are 24,000 training rows and 6,000 validation rows. Both inputs and actions come from the expert archive. The trainer skips FM, teacher relabeling and synthetic replay entirely.
+
+The four shared hidden layers have width 256 (213,268 policy parameters) or 512 (819,732). Both policies keep the five task heads, first-layer LayerNorm, ReLU activations, action MSE, Adam at 0.001, batch size 256 and 100 epochs per stage. For each width the previous stage's best validation checkpoint initializes the next stage. The same seed controls trajectory selection and minibatch order across widths.
+
+## Real trajectories · shared historical budget
 
 ```bash
 python -B train.py --config config.yaml --run cw5-sac-final-real-30plus30-seed0 \
