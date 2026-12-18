@@ -63,7 +63,7 @@ def prepare_evaluator():
     return python
 
 
-def run_gpu(*, seed=0, smoke=False, eval_workers=0, real_policy_width=None):
+def run_gpu(*, seed=0, smoke=False, eval_workers=0, real_policy_width=None, episodes_per_task=30):
     """Keep the original FM invocation for existing notebooks. Real runs are bundled together below."""
     import torch
     import yaml
@@ -83,9 +83,12 @@ def run_gpu(*, seed=0, smoke=False, eval_workers=0, real_policy_width=None):
         replay = ["--fm-per-task"]
         packages.append("torchdiffeq")
     else:
-        if (cfg["current_budget"], cfg["replay_budget"]) != (30, 30) or "policy" in cfg:
-            raise ValueError("对照实验需要每任务 30 条真实轨迹和确定性策略。")
-        prefix = ("smoke" if smoke else "cw5-expert") + f"-real-per-task-4x{real_policy_width}"
+        if type(episodes_per_task) is not int or not 2 <= episodes_per_task <= 200:
+            raise ValueError("每任务轨迹总数必须是 2 到 200 之间的整数。")
+        if "policy" in cfg:
+            raise ValueError("对照实验需要确定性策略。")
+        cfg["current_budget"] = cfg["replay_budget"] = episodes_per_task
+        prefix = ("smoke" if smoke else "cw5-expert") + f"-real-per-task-{episodes_per_task}-4x{real_policy_width}"
         replay = ["--real-per-task", "--policy-width", str(real_policy_width)]
     eval_python = prepare_evaluator()
     cfg["device"] = "cuda"
@@ -140,14 +143,18 @@ def compare_real_runs(runs):
         if (not cfg.get("real_per_task") or not cfg.get("real_replay") or "generator" in cfg
                 or cfg["bc"].pop("hidden_dim") != width):
             raise ValueError(f"Unexpected real policy configuration in {out}")
+        count = cfg["current_budget"]
+        if cfg["replay_budget"] != count:
+            raise ValueError("每个旧任务应保留首次抽取的全部轨迹。")
+        nval = max(1, round(count * 0.2))
         splits, updates = {}, []
         for stage, task in enumerate(cfg["tasks"][:cfg["stages"]]):
             report = json.loads((out / f"stage_{stage}_{task}/report.json").read_text())
             splits[task] = report["splits"][task]
             if (report["splits"] != splits or not report.get("real_replay")
-                    or len(splits[task]["train_ids"]) != 24 or len(splits[task]["validation_ids"]) != 6
+                    or len(splits[task]["train_ids"]) != count - nval or len(splits[task]["validation_ids"]) != nval
                     or set(report["replay"]) != set(cfg["tasks"][:stage])
-                    or any(row["source"] != "sac_episodes" or row["units"] != 30
+                    or any(row["source"] != "sac_episodes" or row["units"] != count
                            for row in report["replay"].values())):
                 raise ValueError(f"Real trajectories changed at stage {stage} in {out}")
             updates.append(report["bc"]["actual_gradient_updates"])
@@ -167,19 +174,20 @@ def compare_real_runs(runs):
     return summary
 
 
-def run_real_policies(*, widths=(256, 512), seed=0, smoke=False, eval_workers=0):
+def run_real_policies(*, widths=(256, 512), episodes_per_task=30, seed=0, smoke=False, eval_workers=0):
     """Train each width from scratch with the same real SAC episodes and evaluation bank."""
     if widths not in ((256,), (512,), (256, 512)):
         raise ValueError("请选择 4×256、4×512 或两者对照。")
-    runs = {width: run_gpu(seed=seed, smoke=smoke, eval_workers=eval_workers, real_policy_width=width)
+    runs = {width: run_gpu(seed=seed, smoke=smoke, eval_workers=eval_workers,
+                           real_policy_width=width, episodes_per_task=episodes_per_task)
             for width in widths}
     summary = compare_real_runs(runs)
     if not smoke:
         from google.colab import files
         label = "-".join(f"4x{w}" for w in widths)
-        path = ROOT.parent / f"cw5-real-per-task-{label}-seed{seed}-{time.time_ns()}.zip"
+        path = ROOT.parent / f"cw5-real-per-task-{episodes_per_task}-{label}-seed{seed}-{time.time_ns()}.zip"
         with ZipFile(path, "x", compression=ZIP_DEFLATED) as archive:
-            archive.writestr("comparison.json", json.dumps(dict(seed=seed, **summary), indent=2))
+            archive.writestr("comparison.json", json.dumps(dict(seed=seed, episodes_per_task=episodes_per_task, **summary), indent=2))
             for out in runs.values():
                 for file in out.rglob("*"):
                     if file.is_file():

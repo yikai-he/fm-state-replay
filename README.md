@@ -105,19 +105,20 @@ python -B train.py --config config.yaml --run cw5-expert-fm-30-per-task-seed0 \
 
 With `--fm-per-task`, each arriving task uses 30 real SAC episodes. Every earlier task gets 30 freshly generated groups at each stage. The previous BC policy supplies their actions. Each group samples 200 timestep-conditioned states independently, with one reference goal per group drawn with replacement from that task's training goals. Each task contributes 24 training and 6 validation groups. Total groups grow from 30 to 150 over CW5, increasing the number of updates per epoch. Without the flag, FM shares the replay budget across all earlier tasks.
 
-## Real trajectories · 30 episodes per task
+## Real trajectories · 100 episodes per task
 
-The main Colab notebook uses the following two commands with GPU training and the pinned CPU evaluator. The same commands work locally with the CPU preset.
+The Colab form sets both budgets to `EPISODES_PER_TASK` (default 100). Set it to 30 to repeat the previous comparison. The following commands reproduce the 100-episode setup locally on CPU.
 
 ```bash
+sed -e 's/^current_budget: 30$/current_budget: 100/' -e 's/^replay_budget: 30$/replay_budget: 100/' config.yaml > .colab-real-100.yaml
 for width in 256 512
 do
-  python -B train.py --config config.yaml --seed 0 --real-per-task --policy-width "$width" \
-    --run "cw5-expert-real-per-task-4x${width}-seed0" --eval-python ../continual-learning/.venv/bin/python
+  python -B train.py --config .colab-real-100.yaml --seed 0 --real-per-task --policy-width "$width" \
+    --run "cw5-expert-real-per-task-100-4x${width}-seed0" --eval-python ../continual-learning/.venv/bin/python
 done
 ```
 
-Each task contributes 30 real SAC expert episodes when it arrives. The same 24 training and 6 validation episodes stay in their original partitions at every later stage. The five stages therefore use 30, 60, 90, 120 and 150 episodes. At the final stage there are 24,000 training rows and 6,000 validation rows. Both inputs and actions come from the expert archive. The trainer skips FM, teacher relabeling and synthetic replay entirely.
+Each task contributes 100 real SAC expert episodes when it arrives. The same 80 training and 20 validation episodes stay in their original partitions at every later stage. The five stages therefore use 100, 200, 300, 400 and 500 episodes. At the final stage there are 80,000 training rows and 20,000 validation rows. Both inputs and actions come from the expert archive. The trainer skips FM, teacher relabeling and synthetic replay entirely.
 
 The four shared hidden layers have width 256 (213,268 policy parameters) or 512 (819,732). Both policies keep the five task heads, first-layer LayerNorm, ReLU activations, action MSE, Adam at 0.001, batch size 256 and 100 epochs per stage. For each width the previous stage's best validation checkpoint initializes the next stage. The same seed controls trajectory selection and minibatch order across widths.
 

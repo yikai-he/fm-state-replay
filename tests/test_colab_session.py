@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import torch
+import yaml
 
 from colab import session
 
@@ -57,10 +58,11 @@ class ColabSessionTests(unittest.TestCase):
                 exec(form, namespace)
             namespace["session"]["run_real_policies"] = real
             exec(form.replace("EVAL_WORKERS = 0", "EVAL_WORKERS = 2"), namespace)
-            real.assert_called_once_with(widths=(256, 512), seed=0, eval_workers=2)
+            real.assert_called_once_with(widths=(256, 512), episodes_per_task=100, seed=0, eval_workers=2)
             smoke = form.replace("RUN_FULL = True", "RUN_FULL = False").replace("RUN_SMOKE = False", "RUN_SMOKE = True")
+            smoke = smoke.replace("EPISODES_PER_TASK = 100", "EPISODES_PER_TASK = 30")
             exec(smoke.replace('POLICIES = "4x256 + 4x512"', 'POLICIES = "4x512"'), namespace)
-            real.assert_called_with(widths=(512,), seed=0, smoke=True, eval_workers=0)
+            real.assert_called_with(widths=(512,), episodes_per_task=30, seed=0, smoke=True, eval_workers=0)
             fm.assert_not_called()
 
     def test_fm_notebooks_block_an_old_offline_launcher(self):
@@ -94,17 +96,19 @@ class ColabSessionTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--seed") + 1], "3")
             width = int(cmd[cmd.index("--policy-width") + 1])
             out = self.root / "outputs" / cmd[cmd.index("--run") + 1]
-            self.assertIn(f"4x{width}-seed3", out.name)
+            self.assertIn(f"100-4x{width}-seed3", out.name)
+            preset = yaml.safe_load((self.root / cmd[cmd.index("--config") + 1]).read_text())
+            self.assertEqual((preset["current_budget"], preset["replay_budget"]), (100, 100))
             (out / "evaluation").mkdir(parents=True)
             cfg = dict(real_per_task=True, real_replay=True, bc=dict(hidden_dim=width),
-                       tasks=["a", "b"], stages=2, seed=3)
+                       tasks=["a", "b"], stages=2, seed=3, current_budget=100, replay_budget=100)
             (out / "config.json").write_text(json.dumps(cfg))
             (out / "complete.json").write_text("{}")
             for stage, task in enumerate(cfg["tasks"]):
                 folder = out / f"stage_{stage}_{task}"
                 folder.mkdir()
-                split = dict(train_ids=list(range(24)), validation_ids=list(range(24, 30)))
-                report = dict(real_replay=True, replay={"a": dict(source="sac_episodes", units=30)} if stage else {},
+                split = dict(train_ids=list(range(80)), validation_ids=list(range(80, 100)))
+                report = dict(real_replay=True, replay={"a": dict(source="sac_episodes", units=100)} if stage else {},
                               splits=dict.fromkeys(cfg["tasks"][:stage + 1], split),
                               bc=dict(actual_gradient_updates=stage + 1))
                 (folder / "report.json").write_text(json.dumps(report))
@@ -121,12 +125,13 @@ class ColabSessionTests(unittest.TestCase):
               patch.object(session, "prepare_evaluator", return_value="python"),
               patch.object(session.subprocess, "Popen", side_effect=fake_training),
               patch.dict(sys.modules, {"google.colab": colab}), redirect_stdout(StringIO())):
-            runs = session.run_real_policies(seed=3)
+            runs = session.run_real_policies(seed=3, episodes_per_task=100)
             self.assertEqual(len(commands), 2)
             self.assertEqual(list(runs), [256, 512])
             colab.files.download.assert_called_once()
             with ZipFile(colab.files.download.call_args.args[0]) as archive:
                 comparison = json.loads(archive.read("comparison.json"))
+                self.assertEqual(comparison["episodes_per_task"], 100)
                 self.assertEqual(set(comparison["policies"]), {"256", "512"})
                 self.assertAlmostEqual(comparison["ap_512_minus_256_percentage_points"], 5)
                 for run in runs.values():
